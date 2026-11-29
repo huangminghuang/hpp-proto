@@ -1,0 +1,5 @@
+{
+"anyField":{"@type":"re/google.protobuf.FieldMask","value":"/ut/she"},
+
+"anyField":{"@type":"ts/google.protobuf.FieldMask","value":"/ut/sha"},
+"fieldMaskField":"/u"}
