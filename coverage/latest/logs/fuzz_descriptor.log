@@ -1,12 +1,12 @@
 INFO: Running with entropic power schedule (0xFF, 100).
-INFO: Seed: 1983835384
-MERGE-OUTER: 8419 files, 0 in the initial corpus, 0 processed earlier
+INFO: Seed: 2787764325
+MERGE-OUTER: 8407 files, 0 in the initial corpus, 0 processed earlier
 MERGE-OUTER: attempt 1
 INFO: Running with entropic power schedule (0xFF, 100).
-INFO: Seed: 1983871704
+INFO: Seed: 2787815479
 INFO: -max_len is not provided; libFuzzer will not generate inputs larger than 1048576 bytes
 MERGE-INNER: using the control file '/tmp/libFuzzerTemp.Merge196.txt'
-MERGE-INNER: 8419 total files; 0 processed earlier; will process 8419 files now
+MERGE-INNER: 8407 total files; 0 processed earlier; will process 8407 files now
 #1	pulse  exec/s: 0 rss: 30Mb
 #2	pulse  exec/s: 0 rss: 30Mb
 #4	pulse  exec/s: 0 rss: 30Mb
@@ -15,14 +15,14 @@ MERGE-INNER: 8419 total files; 0 processed earlier; will process 8419 files now
 #32	pulse  exec/s: 0 rss: 30Mb
 #64	pulse  exec/s: 0 rss: 30Mb
 #128	pulse  exec/s: 0 rss: 30Mb
-#256	pulse  exec/s: 0 rss: 31Mb
-#512	pulse  exec/s: 0 rss: 31Mb
-#1024	pulse  exec/s: 0 rss: 31Mb
-#2048	pulse  exec/s: 0 rss: 31Mb
-#4096	pulse  exec/s: 0 rss: 31Mb
-#8192	pulse  exec/s: 4096 rss: 249Mb
-#8419	DONE   exec/s: 2806 rss: 249Mb
+#256	pulse  exec/s: 0 rss: 30Mb
+#512	pulse  exec/s: 0 rss: 30Mb
+#1024	pulse  exec/s: 0 rss: 30Mb
+#2048	pulse  exec/s: 0 rss: 30Mb
+#4096	pulse  exec/s: 0 rss: 30Mb
+#8192	pulse  exec/s: 8192 rss: 249Mb
+#8407	DONE   exec/s: 4203 rss: 249Mb
 MERGE-OUTER: successful in 1 attempt(s)
-MERGE-OUTER: the control file has 1029814 bytes
+MERGE-OUTER: the control file has 1028315 bytes
 MERGE-OUTER: consumed 0Mb (31Mb rss) to parse the control file
 MERGE-OUTER: 0 new files with 0 new features added; 0 new coverage edges
