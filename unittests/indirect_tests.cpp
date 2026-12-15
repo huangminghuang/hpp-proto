@@ -21,6 +21,26 @@ struct ThrowingDefaultMessage {
   bool operator==(const ThrowingDefaultMessage &) const = default;
 };
 
+// Force all eligible members to compile, including the private allocator paths.
+template class hpp_proto::indirect<int, std::pmr::polymorphic_allocator<int>>;
+static_assert(std::is_member_function_pointer_v<decltype(&hpp_proto::indirect<int>::swap)>);
+
+struct Immovable {
+  int value{};
+  Immovable() = default;
+  Immovable(const Immovable &) = delete;
+  Immovable &operator=(const Immovable &) = delete;
+  Immovable(Immovable &&) = delete;
+  Immovable &operator=(Immovable &&) = delete;
+  ~Immovable() = default;
+
+  friend void swap(Immovable &lhs, Immovable &rhs) noexcept { std::swap(lhs.value, rhs.value); }
+};
+
+struct InPlaceOnly : Immovable {
+  explicit InPlaceOnly(int initial) { value = initial; }
+};
+
 using indirect_with_throwing_move_ctor_alloc = hpp_proto::indirect<int, throwing_move_ctor_allocator<int>>;
 using indirect_with_throwing_move_assign_alloc = hpp_proto::indirect<int, throwing_move_assign_allocator<int>>;
 using indirect_with_throwing_swap_alloc = hpp_proto::indirect<int, throwing_swap_allocator<int>>;
@@ -319,6 +339,43 @@ const boost::ut::suite indirect_exception_safety_tests = [] {
     value.swap(value);
 
     expect(eq(*value, 22));
+  };
+
+  "swap_immovable_values_across_unequal_resources"_test = [] {
+    using Wrapped = hpp_proto::indirect<Immovable, std::pmr::polymorphic_allocator<Immovable>>;
+    std::pmr::monotonic_buffer_resource first;
+    std::pmr::monotonic_buffer_resource second;
+    Wrapped left(std::allocator_arg, &first);
+    Wrapped right(std::allocator_arg, &second);
+    left->value = 1;
+    right->value = 2;
+
+    left.swap(right);
+    expect(eq(left->value, 2));
+    expect(eq(right->value, 1));
+
+    Wrapped keeper(std::move(left));
+    right.swap(left);
+    expect(eq(left->value, 1));
+    expect(eq(keeper->value, 2));
+    expect(left.get_allocator().resource() == &first);
+  };
+
+  "swap_in_place_only_values_requires_storage_on_both_sides_for_unequal_allocators"_test = [] {
+    using Wrapped = hpp_proto::indirect<InPlaceOnly, std::pmr::polymorphic_allocator<InPlaceOnly>>;
+    std::pmr::monotonic_buffer_resource first;
+    std::pmr::monotonic_buffer_resource second;
+    Wrapped left(std::allocator_arg, &first, std::in_place, 1);
+    Wrapped right(std::allocator_arg, &second, std::in_place, 2);
+    left.swap(right);
+    expect(eq(left->value, 2));
+    expect(eq(right->value, 1));
+
+    auto swap_with_empty = [&] { right.swap(left); };
+    Wrapped keeper(std::move(left));
+    expect(throws<std::logic_error>(swap_with_empty));
+    expect(eq(right->value, 1));
+    expect(eq(keeper->value, 2));
   };
 
   "swap_with_unequal_allocators_moves_values_without_stealing_storage"_test = [] {

@@ -27,6 +27,10 @@ struct glz::meta<TestRecursiveMessage<Traits>> {
   static constexpr auto value = object("a", &T::a, "i", &T::i);
 };
 
+// Force all eligible members to compile, including the private allocator paths.
+template class hpp_proto::optional_indirect<int, std::pmr::polymorphic_allocator<int>>;
+static_assert(std::is_member_function_pointer_v<decltype(&hpp_proto::optional_indirect<int>::swap)>);
+
 using optional_with_throwing_move_ctor_alloc = hpp_proto::optional_indirect<int, throwing_move_ctor_allocator<int>>;
 using optional_with_throwing_move_assign_alloc = hpp_proto::optional_indirect<int, throwing_move_assign_allocator<int>>;
 using optional_with_throwing_swap_alloc = hpp_proto::optional_indirect<int, throwing_swap_allocator<int>>;
