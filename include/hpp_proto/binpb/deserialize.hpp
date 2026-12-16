@@ -53,6 +53,48 @@ constexpr void materialize_for_search(auto &range) {
 }
 
 template <typename T>
+concept repeated_view = concepts::dynamic_sized_view<T> && !concepts::contiguous_byte_range<T>;
+
+// Count repeated views preceding a metadata index, giving its compact capacity slot.
+template <typename T, std::size_t Index>
+constexpr std::size_t repeated_view_capacity_index() {
+  return []<std::size_t... I>(std::index_sequence<I...>) {
+    return (std::size_t{0} + ... +
+            static_cast<std::size_t>(
+                repeated_view<std::remove_cvref_t<
+                    decltype(std::tuple_element_t<I, typename util::meta_of<T>::type>::get(std::declval<T &>()))>>));
+  }(std::make_index_sequence<Index>{});
+}
+
+// Spans do not carry capacity. Keep it for the duration of a message decode so
+// interleaved occurrences of a repeated field can reuse geometrically grown
+// arena storage. Only repeated views get slots; other fields need no bookkeeping.
+template <std::size_t N>
+struct lazy_repeated_view_capacities {
+  std::array<std::size_t, N> *values = nullptr;
+  static constexpr std::size_t size() { return N; }
+  static constexpr bool empty() { return N == 0; }
+  constexpr auto &get(auto &context) {
+    if (values == nullptr) {
+      using storage_type = std::array<std::size_t, N>;
+      values = std::construct_at(
+          static_cast<storage_type *>(context.memory_resource().allocate(sizeof(storage_type), alignof(storage_type))));
+    }
+    return *values;
+  }
+};
+
+template <typename T>
+constexpr auto repeated_view_capacities() {
+  if constexpr (concepts::has_meta<T>) {
+    constexpr auto count = repeated_view_capacity_index<T, std::tuple_size_v<typename util::meta_of<T>::type>>();
+    return lazy_repeated_view_capacities<count>{};
+  } else {
+    return lazy_repeated_view_capacities<0>{};
+  }
+}
+
+template <typename T>
 struct input_span {
   using value_type = T;
   const value_type *_begin = nullptr;
@@ -1288,13 +1330,26 @@ constexpr status deserialize_oneof(uint32_t tag, auto &&item, concepts::is_basic
   }
 }
 
-template <std::uint32_t Index>
+template <std::uint32_t Index, std::size_t N = 0>
 constexpr status deserialize_field_by_index(uint32_t tag, concepts::has_meta auto &item,
-                                            concepts::is_basic_in auto &archive, auto &&unknown_fields) {
+                                            concepts::is_basic_in auto &archive, auto &&unknown_fields,
+                                            lazy_repeated_view_capacities<N> &capacities) {
   if constexpr (Index != UINT32_MAX) {
     using type = std::remove_reference_t<decltype(item)>;
     using Meta = util::field_meta_of<type, Index>::type;
-    return deserialize_field(Meta::get(item), Meta(), tag, archive, unknown_fields);
+    if constexpr (N != 0 && repeated_view<std::remove_cvref_t<decltype(Meta::get(item))>>) {
+      constexpr auto capacity_index = repeated_view_capacity_index<type, Index>();
+      static_assert(capacity_index < N);
+      auto &field = Meta::get(item);
+      if (!field.empty()) [[unlikely]] {
+        // A zero slot deliberately copies any pre-existing/borrowed storage.
+        auto v = detail::arena_vector{field, archive.context, capacities.get(archive.context)[capacity_index]};
+        return deserialize_field(v, Meta(), tag, archive, unknown_fields);
+      }
+      return deserialize_field(field, Meta(), tag, archive, unknown_fields);
+    } else {
+      return deserialize_field(Meta::get(item), Meta(), tag, archive, unknown_fields);
+    }
   } else if (archive.in_avail() > 0) {
     return skip_field(tag, archive, unknown_fields);
   } else {
@@ -1302,16 +1357,35 @@ constexpr status deserialize_field_by_index(uint32_t tag, concepts::has_meta aut
   }
 }
 
+template <std::size_t N = 0>
 constexpr status deserialize_field_by_tag(uint32_t tag, concepts::has_meta auto &item,
-                                          concepts::is_basic_in auto &archive, auto &&unknown_fields) {
+                                          concepts::is_basic_in auto &archive, auto &&unknown_fields,
+                                          lazy_repeated_view_capacities<N> &capacities) {
   using type = std::remove_cvref_t<decltype(item)>;
   using dispatcher_t = util::reverse_indices<type>;
   if (tag_number(tag) == 0) {
     return std::errc::bad_message;
   }
   return dispatcher_t::dispatch(tag_number(tag), [&](auto index) {
-    return deserialize_field_by_index<decltype(index)::value>(tag, item, archive, unknown_fields);
+    return deserialize_field_by_index<decltype(index)::value>(tag, item, archive, unknown_fields, capacities);
   });
+}
+
+constexpr status deserialize_field_by_tag(uint32_t tag, concepts::has_meta auto &item,
+                                          concepts::is_basic_in auto &archive, auto &&unknown_fields) {
+  lazy_repeated_view_capacities<0> capacities;
+  return deserialize_field_by_tag(tag, item, archive, unknown_fields, capacities);
+}
+
+template <std::size_t N>
+constexpr status deserialize_field_with_capacities(uint32_t tag, auto &item, auto &archive, auto &unknown_fields,
+                                                   lazy_repeated_view_capacities<N> &capacities) {
+  if constexpr (N == 0) {
+    // Keep the four-argument customization point for dynamic messages.
+    return deserialize_field_by_tag(tag, item, archive, unknown_fields);
+  } else {
+    return deserialize_field_by_tag(tag, item, archive, unknown_fields, capacities);
+  }
 }
 
 constexpr auto &get_unknown_fields(auto &item)
@@ -1337,13 +1411,14 @@ constexpr status deserialize_group(uint32_t field_num, auto &&item, concepts::is
 
   decltype(auto) unknown_fields = get_unknown_fields(item);
   decltype(auto) modifiable_unknown_fields = detail::as_modifiable(archive.context, unknown_fields);
+  auto capacities = repeated_view_capacities<std::remove_cvref_t<decltype(item)>>();
   while (archive.in_avail() > 0) {
     auto tag = archive.read_tag();
     if (hpp_proto::tag_type(tag) == wire_type::egroup && field_num == tag_number(tag)) {
       return {};
     }
-    if (auto result = deserialize_field_by_tag(tag, item, archive, modifiable_unknown_fields); !result.ok())
-        [[unlikely]] {
+    if (auto result = deserialize_field_with_capacities(tag, item, archive, modifiable_unknown_fields, capacities);
+        !result.ok()) [[unlikely]] {
       return result;
     }
   }
@@ -1370,9 +1445,11 @@ constexpr status deserialize(auto &&item, concepts::is_basic_in auto &archive) {
 
   decltype(auto) unknown_fields = get_unknown_fields(item);
   decltype(auto) modifiable_unknown_fields = detail::as_modifiable(archive.context, unknown_fields);
+  auto capacities = repeated_view_capacities<std::remove_cvref_t<decltype(item)>>();
   while (archive.in_avail() > 0) {
     auto tag = archive.read_tag();
-    if (auto result = deserialize_field_by_tag(tag, item, archive, modifiable_unknown_fields); !result.ok()) {
+    if (auto result = deserialize_field_with_capacities(tag, item, archive, modifiable_unknown_fields, capacities);
+        !result.ok()) {
       [[unlikely]] return result;
     }
   }
