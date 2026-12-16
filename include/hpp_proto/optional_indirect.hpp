@@ -20,7 +20,8 @@ private:
   using allocator_traits = std::allocator_traits<allocator_type>;
   using pointer = allocator_traits::pointer;
 
-  [[no_unique_address]] allocator_type alloc_{};
+  // Aggregate allocators need value initialization even when PMR does not.
+  [[no_unique_address]] allocator_type alloc_{}; // NOLINT(readability-redundant-member-init)
   pointer obj_ = nullptr;
 
 public:
@@ -94,39 +95,47 @@ public:
     emplace(std::forward<Args>(args)...);
   }
 
-  constexpr optional_indirect & // NOLINTNEXTLINE(bugprone-exception-escape,misc-no-recursion)
-  operator=(optional_indirect &&other) noexcept((allocator_traits::propagate_on_container_move_assignment::value &&
-                                                 std::is_nothrow_move_assignable_v<allocator_type>) ||
-                                                allocator_traits::is_always_equal::value) {
-    if (this == &other) {
-      return *this;
-    }
-    if constexpr (allocator_traits::propagate_on_container_move_assignment::value) {
+  constexpr optional_indirect &
+  operator=(optional_indirect &&other) noexcept(std::is_nothrow_move_assignable_v<allocator_type>)
+    requires(allocator_traits::propagate_on_container_move_assignment::value)
+  {
+    if (this != &other) {
       reset();
       alloc_ = std::move(other.alloc_);
       obj_ = std::exchange(other.obj_, nullptr);
-      return *this;
-    } else if constexpr (allocator_traits::is_always_equal::value) {
+    }
+    return *this;
+  }
+
+  constexpr optional_indirect &operator=(optional_indirect &&other) noexcept
+    requires(!allocator_traits::propagate_on_container_move_assignment::value &&
+             allocator_traits::is_always_equal::value)
+  {
+    if (this != &other) {
       reset();
       obj_ = std::exchange(other.obj_, nullptr);
-      return *this;
-    } else {
-      if (alloc_ == other.alloc_) {
-        reset();
-        obj_ = std::exchange(other.obj_, nullptr);
-        return *this;
-      }
-      if (other.obj_) {
-        if (obj_) {
-          *raw_ptr() = std::move(*other.raw_ptr());
-        } else {
-          emplace(std::move(*other.raw_ptr()));
-        }
-      } else {
-        reset();
-      }
-      return *this;
     }
+    return *this;
+  }
+
+  // Unequal non-propagating allocators require value move/allocate fallback, so this overload cannot be noexcept.
+  // NOLINTNEXTLINE(bugprone-exception-escape,cppcoreguidelines-noexcept-move-operations,hicpp-noexcept-move,misc-no-recursion,performance-noexcept-move-constructor)
+  constexpr optional_indirect &operator=(optional_indirect &&other)
+    requires(!allocator_traits::propagate_on_container_move_assignment::value &&
+             !allocator_traits::is_always_equal::value)
+  {
+    // Unequal allocators imply distinct objects. Only the pointer transfer needs a self-move check.
+    if (alloc_ != other.alloc_ && other.obj_) {
+      if (obj_) {
+        *raw_ptr() = std::move(*other.raw_ptr());
+      } else {
+        emplace(std::move(*other.raw_ptr()));
+      }
+    } else if (this != &other) {
+      reset();
+      obj_ = std::exchange(other.obj_, nullptr);
+    }
+    return *this;
   }
 
   // NOLINTNEXTLINE(cppcoreguidelines-rvalue-reference-param-not-moved)
@@ -199,31 +208,11 @@ public:
     return emplace_impl(std::forward<Args>(args)...);
   }
 
+  // Unequal non-propagating allocators can require allocation or a throwing value swap.
   // NOLINTNEXTLINE(bugprone-exception-escape)
-  constexpr void swap(optional_indirect &other) noexcept(
-      (allocator_traits::propagate_on_container_swap::value && std::is_nothrow_swappable_v<allocator_type>) ||
-      (!allocator_traits::propagate_on_container_swap::value && allocator_traits::is_always_equal::value)) {
-    if (this == &other) {
-      return;
-    }
-    using std::swap;
-    if constexpr (allocator_traits::propagate_on_container_swap::value) {
-      swap(alloc_, other.alloc_);
-    }
-    if constexpr (allocator_traits::is_always_equal::value) {
-      swap(obj_, other.obj_);
-      return;
-    }
-    if (alloc_ == other.alloc_) {
-      swap(obj_, other.obj_);
-    } else if (obj_ && other.obj_) {
-      swap(*raw_ptr(), *other.raw_ptr());
-    } else if (obj_) {
-      other.emplace(std::move(*raw_ptr()));
-      reset();
-    } else if (other.obj_) {
-      emplace(std::move(*other.raw_ptr()));
-      other.reset();
+  constexpr void swap(optional_indirect &other) noexcept(noexcept(swap_impl(other, always_swap_storage{}))) {
+    if (this != &other) {
+      swap_impl(other, always_swap_storage{});
     }
   }
 
@@ -362,6 +351,44 @@ private:
 
   [[nodiscard]] constexpr T *raw_ptr() noexcept { return std::to_address(obj_); }
   [[nodiscard]] constexpr const T *raw_ptr() const noexcept { return std::to_address(obj_); }
+
+  using always_swap_storage = std::bool_constant<allocator_traits::propagate_on_container_swap::value ||
+                                                 allocator_traits::is_always_equal::value>;
+
+  constexpr void swap_impl(optional_indirect &other, std::true_type /*always_swap_storage*/) noexcept(
+      !allocator_traits::propagate_on_container_swap::value || std::is_nothrow_swappable_v<allocator_type>) {
+    using std::swap;
+    if constexpr (allocator_traits::propagate_on_container_swap::value) {
+      swap(alloc_, other.alloc_);
+    }
+    swap(obj_, other.obj_);
+  }
+
+  constexpr void swap_impl(optional_indirect &other, std::false_type /*always_swap_storage*/)
+    requires(!always_swap_storage::value)
+  {
+    using std::swap;
+    if (alloc_ == other.alloc_) {
+      swap(obj_, other.obj_);
+    } else if (obj_ && other.obj_) {
+      swap(*raw_ptr(), *other.raw_ptr());
+    } else {
+      swap_with_empty(other);
+    }
+  }
+
+  constexpr void swap_with_empty(optional_indirect &other) {
+    if (obj_) {
+      move_value_to_empty(other);
+    } else if (other.obj_) {
+      other.move_value_to_empty(*this);
+    }
+  }
+
+  constexpr void move_value_to_empty(optional_indirect &empty) {
+    empty.emplace(std::move(*raw_ptr()));
+    reset();
+  }
 };
 
 /// Used for recursive non-owning message types

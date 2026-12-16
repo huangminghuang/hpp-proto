@@ -3,6 +3,7 @@
 #include <compare>
 #include <initializer_list>
 #include <memory>
+#include <stdexcept>
 #include <type_traits>
 #include <utility>
 
@@ -19,7 +20,8 @@ private:
   using allocator_traits = std::allocator_traits<allocator_type>;
   using pointer = allocator_traits::pointer;
 
-  [[no_unique_address]] allocator_type alloc_{};
+  // Aggregate allocators need value initialization even when PMR does not.
+  [[no_unique_address]] allocator_type alloc_{}; // NOLINT(readability-redundant-member-init)
   pointer obj_;
 
 public:
@@ -109,35 +111,46 @@ public:
     return *this;
   }
 
-  constexpr indirect & // NOLINTNEXTLINE(bugprone-exception-escape)
-  operator=(indirect &&other) noexcept((allocator_traits::propagate_on_container_move_assignment::value &&
-                                        std::is_nothrow_move_assignable_v<allocator_type>) ||
-                                       allocator_traits::is_always_equal::value) {
-    if (this == &other) {
-      return *this;
-    }
-    if constexpr (allocator_traits::propagate_on_container_move_assignment::value) {
+  constexpr indirect &operator=(indirect &&other) noexcept(std::is_nothrow_move_assignable_v<allocator_type>)
+    requires(allocator_traits::propagate_on_container_move_assignment::value)
+  {
+    if (this != &other) {
       destroy();
       alloc_ = std::move(other.alloc_);
       obj_ = std::exchange(other.obj_, nullptr);
-      return *this;
-    } else if constexpr (allocator_traits::is_always_equal::value) {
+    }
+    return *this;
+  }
+
+  constexpr indirect &operator=(indirect &&other) noexcept
+    requires(!allocator_traits::propagate_on_container_move_assignment::value &&
+             allocator_traits::is_always_equal::value)
+  {
+    if (this != &other) {
       destroy();
       obj_ = std::exchange(other.obj_, nullptr);
-      return *this;
-    } else {
-      if (alloc_ == other.alloc_) {
-        destroy();
-        obj_ = std::exchange(other.obj_, nullptr);
-        return *this;
-      }
+    }
+    return *this;
+  }
+
+  // Unequal non-propagating allocators require value move/allocate fallback, so this overload cannot be noexcept.
+  // NOLINTNEXTLINE(bugprone-exception-escape,cppcoreguidelines-noexcept-move-operations,hicpp-noexcept-move,performance-noexcept-move-constructor)
+  constexpr indirect &operator=(indirect &&other)
+    requires(!allocator_traits::propagate_on_container_move_assignment::value &&
+             !allocator_traits::is_always_equal::value)
+  {
+    // Unequal allocators imply distinct objects. Only the pointer transfer needs a self-move check.
+    if (alloc_ != other.alloc_ && other.obj_) {
       if (obj_) {
         *raw_ptr() = std::move(*other.raw_ptr());
       } else {
         obj_ = allocate_construct(std::move(*other.raw_ptr()));
       }
-      return *this;
+    } else if (this != &other) {
+      destroy();
+      obj_ = std::exchange(other.obj_, nullptr);
     }
+    return *this;
   }
 
   [[nodiscard]] constexpr T &value() & noexcept { return *raw_ptr(); }
@@ -179,21 +192,12 @@ public:
     return *raw_ptr() <=> *rhs.raw_ptr();
   }
 
-  constexpr void swap(indirect &other) noexcept(allocator_traits::is_always_equal::value ||
-                                                (allocator_traits::propagate_on_container_swap::value &&
-                                                 std::is_nothrow_swappable_v<allocator_type>)) {
-    using std::swap;
-    if constexpr (allocator_traits::propagate_on_container_swap::value) {
-      swap(alloc_, other.alloc_);
-    }
-    if constexpr (allocator_traits::is_always_equal::value) {
-      swap(obj_, other.obj_);
-    } else {
-      if (alloc_ == other.alloc_) {
-        swap(obj_, other.obj_);
-      } else {
-        swap(*raw_ptr(), *other.raw_ptr());
-      }
+  // Swapping with a moved-from indirect across unequal non-propagating allocators
+  // throws std::logic_error if the destination cannot construct a replacement.
+  // NOLINTNEXTLINE(bugprone-exception-escape)
+  constexpr void swap(indirect &other) noexcept(noexcept(swap_impl(other, always_swap_storage{}))) {
+    if (this != &other) {
+      swap_impl(other, always_swap_storage{});
     }
   }
 
@@ -202,6 +206,51 @@ public:
 private:
   [[nodiscard]] constexpr T *raw_ptr() noexcept { return std::to_address(obj_); }
   [[nodiscard]] constexpr const T *raw_ptr() const noexcept { return std::to_address(obj_); }
+
+  using always_swap_storage = std::bool_constant<allocator_traits::propagate_on_container_swap::value ||
+                                                 allocator_traits::is_always_equal::value>;
+
+  constexpr void swap_impl(indirect &other, std::true_type /*always_swap_storage*/) noexcept(
+      !allocator_traits::propagate_on_container_swap::value || std::is_nothrow_swappable_v<allocator_type>) {
+    using std::swap;
+    if constexpr (allocator_traits::propagate_on_container_swap::value) {
+      swap(alloc_, other.alloc_);
+    }
+    swap(obj_, other.obj_);
+  }
+
+  constexpr void swap_impl(indirect &other, std::false_type /*always_swap_storage*/)
+    requires(!always_swap_storage::value)
+  {
+    using std::swap;
+    if (alloc_ == other.alloc_) {
+      swap(obj_, other.obj_);
+    } else if (obj_ && other.obj_) {
+      swap(*raw_ptr(), *other.raw_ptr());
+    } else if (obj_) {
+      move_value_to_empty(other);
+    } else if (other.obj_) {
+      other.move_value_to_empty(*this);
+    }
+  }
+
+  constexpr void move_value_to_empty(indirect &empty) {
+    if constexpr (std::is_move_constructible_v<T> ||
+                  (std::uses_allocator_v<T, allocator_type> &&
+                   (std::is_constructible_v<T, allocator_arg_t, const allocator_type &, T &&> ||
+                    std::is_constructible_v<T, T &&, const allocator_type &>))) {
+      empty.obj_ = empty.allocate_construct(std::move(*raw_ptr()));
+    } else if constexpr (std::is_default_constructible_v<T>) {
+      // Keep the new allocation owned by a temporary until the value swap succeeds.
+      indirect replacement(std::allocator_arg, empty.alloc_);
+      using std::swap;
+      swap(*replacement, *raw_ptr());
+      empty.obj_ = std::exchange(replacement.obj_, nullptr);
+    } else {
+      throw std::logic_error("Cannot transfer an immovable value into an empty indirect with a different allocator");
+    }
+    destroy();
+  }
 
   constexpr pointer allocate_default() {
     pointer p = allocator_traits::allocate(alloc_, 1);

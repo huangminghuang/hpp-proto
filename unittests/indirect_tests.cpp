@@ -21,13 +21,41 @@ struct ThrowingDefaultMessage {
   bool operator==(const ThrowingDefaultMessage &) const = default;
 };
 
+// Force all eligible members to compile, including the private allocator paths.
+template class hpp_proto::indirect<int, std::pmr::polymorphic_allocator<int>>;
+static_assert(std::is_member_function_pointer_v<decltype(&hpp_proto::indirect<int>::swap)>);
+
+struct Immovable {
+  int value{};
+  Immovable() = default;
+  Immovable(const Immovable &) = delete;
+  Immovable &operator=(const Immovable &) = delete;
+  Immovable(Immovable &&) = delete;
+  Immovable &operator=(Immovable &&) = delete;
+  ~Immovable() = default;
+
+  friend void swap(Immovable &lhs, Immovable &rhs) noexcept { std::swap(lhs.value, rhs.value); }
+};
+
+struct InPlaceOnly : Immovable {
+  explicit InPlaceOnly(int initial) { value = initial; }
+};
+
 using indirect_with_throwing_move_ctor_alloc = hpp_proto::indirect<int, throwing_move_ctor_allocator<int>>;
 using indirect_with_throwing_move_assign_alloc = hpp_proto::indirect<int, throwing_move_assign_allocator<int>>;
 using indirect_with_throwing_swap_alloc = hpp_proto::indirect<int, throwing_swap_allocator<int>>;
+using indirect_with_tracking_move_assign_alloc = hpp_proto::indirect<int, propagating_move_tracking_allocator<int>>;
+using indirect_with_tracking_swap_alloc = hpp_proto::indirect<int, propagating_swap_tracking_allocator<int>>;
 
 static_assert(!std::is_nothrow_move_constructible_v<indirect_with_throwing_move_ctor_alloc>);
 static_assert(!std::is_nothrow_move_assignable_v<indirect_with_throwing_move_assign_alloc>);
 static_assert(!std::is_nothrow_swappable_v<indirect_with_throwing_swap_alloc>);
+static_assert(noexcept(std::declval<indirect_with_tracking_move_assign_alloc &>() =
+                           std::declval<indirect_with_tracking_move_assign_alloc &&>()));
+static_assert(!noexcept(
+    std::declval<indirect_with_throwing_swap_alloc &>().swap(std::declval<indirect_with_throwing_swap_alloc &>())));
+static_assert(noexcept(
+    std::declval<indirect_with_tracking_swap_alloc &>().swap(std::declval<indirect_with_tracking_swap_alloc &>())));
 
 const boost::ut::suite indirect_tests = [] {
   using namespace boost::ut;
@@ -277,6 +305,94 @@ const boost::ut::suite indirect_exception_safety_tests = [] {
 
     expect(eq(*lhs, 7));
     expect(lhs.get_allocator() == rhs.get_allocator());
+  };
+
+  "move_assignment_with_propagating_allocator_transfers_allocation_owner"_test = [] {
+    expect(propagating_move_assignment_transfers_allocator_and_storage<hpp_proto::indirect>());
+  };
+
+  "move_assignment_with_unequal_allocators_moves_values_without_stealing_storage"_test = [] {
+    expect(unequal_allocator_move_assignment_moves_value_without_stealing_storage<hpp_proto::indirect>());
+  };
+
+  "move_assignment_with_unequal_allocators_ignores_self_move"_test = [] {
+    using Alloc = non_propagating_tracking_allocator<int>;
+    hpp_proto::indirect<int, Alloc> value(std::allocator_arg, Alloc{}, 21);
+
+    value = std::move(value);
+
+    expect(eq(*value, 21));
+  };
+
+  "move_assignment_with_unequal_allocators_handles_moved_from_storage"_test = [] {
+    expect(unequal_allocator_indirect_move_assignment_handles_empty_states<hpp_proto::indirect>());
+  };
+
+  "swap_with_propagating_allocator_keeps_allocations_with_owners"_test = [] {
+    expect(propagating_swap_between_engaged_objects_transfers_allocators<hpp_proto::indirect>());
+  };
+
+  "swap_with_propagating_allocator_ignores_self_swap"_test = [] {
+    using Alloc = propagating_swap_tracking_allocator<int>;
+    hpp_proto::indirect<int, Alloc> value(std::allocator_arg, Alloc{}, 22);
+
+    value.swap(value);
+
+    expect(eq(*value, 22));
+  };
+
+  "swap_immovable_values_across_unequal_resources"_test = [] {
+    using Wrapped = hpp_proto::indirect<Immovable, std::pmr::polymorphic_allocator<Immovable>>;
+    std::pmr::monotonic_buffer_resource first;
+    std::pmr::monotonic_buffer_resource second;
+    Wrapped left(std::allocator_arg, &first);
+    Wrapped right(std::allocator_arg, &second);
+    left->value = 1;
+    right->value = 2;
+
+    left.swap(right);
+    expect(eq(left->value, 2));
+    expect(eq(right->value, 1));
+
+    Wrapped keeper(std::move(left));
+    right.swap(left);
+    expect(eq(left->value, 1));
+    expect(eq(keeper->value, 2));
+    expect(left.get_allocator().resource() == &first);
+  };
+
+  "swap_in_place_only_values_requires_storage_on_both_sides_for_unequal_allocators"_test = [] {
+    using Wrapped = hpp_proto::indirect<InPlaceOnly, std::pmr::polymorphic_allocator<InPlaceOnly>>;
+    std::pmr::monotonic_buffer_resource first;
+    std::pmr::monotonic_buffer_resource second;
+    Wrapped left(std::allocator_arg, &first, std::in_place, 1);
+    Wrapped right(std::allocator_arg, &second, std::in_place, 2);
+    left.swap(right);
+    expect(eq(left->value, 2));
+    expect(eq(right->value, 1));
+
+    auto swap_with_empty = [&] { right.swap(left); };
+    Wrapped keeper(std::move(left));
+    expect(throws<std::logic_error>(swap_with_empty));
+    expect(eq(right->value, 1));
+    expect(eq(keeper->value, 2));
+  };
+
+  "swap_with_unequal_allocators_moves_values_without_stealing_storage"_test = [] {
+    expect(unequal_allocator_swap_between_engaged_objects_moves_values<hpp_proto::indirect>());
+  };
+
+  "swap_with_unequal_allocators_ignores_self_swap"_test = [] {
+    using Alloc = non_propagating_tracking_allocator<int>;
+    hpp_proto::indirect<int, Alloc> value(std::allocator_arg, Alloc{}, 23);
+
+    value.swap(value);
+
+    expect(eq(*value, 23));
+  };
+
+  "swap_with_unequal_allocators_handles_moved_from_storage"_test = [] {
+    expect(unequal_allocator_indirect_swap_handles_empty_states<hpp_proto::indirect>());
   };
 };
 
