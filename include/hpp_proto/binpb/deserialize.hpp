@@ -23,6 +23,8 @@
 #pragma once
 
 #include <cstddef>
+#include <map>
+#include <optional>
 
 #include <hpp_proto/binpb/concepts.hpp>
 #include <hpp_proto/binpb/meta.hpp>
@@ -51,6 +53,24 @@ constexpr void materialize_for_search(auto &range) {
     range.reserve(range.size());
   }
 }
+
+// A singular child can be merged by several recursive calls. Keep the table
+// for one top-level decode and share it across input splits and groups.
+struct repeated_view_cache {
+  std::pmr::memory_resource *resource = nullptr;
+  std::optional<default_cache_memory_resource<>> fallback;
+  std::optional<std::pmr::map<const void *, detail::arena_vector_storage>> fields;
+
+  detail::arena_vector_storage &get(const void *field) {
+    if (!fields) {
+      if (resource == nullptr) {
+        resource = &fallback.emplace().memory_resource();
+      }
+      fields.emplace(resource);
+    }
+    return (*fields)[field];
+  }
+};
 
 template <typename T>
 struct input_span {
@@ -152,6 +172,8 @@ struct basic_in {
   input_span<input_buffer_region<Byte>> rest;
   ptrdiff_t size_exclude_current = 0; // the remaining size excluding those in current region without slope area
   Context &context;                   // NOLINT(cppcoreguidelines-avoid-const-or-ref-data-members)
+
+  repeated_view_cache *view_cache = nullptr;
 
   constexpr static bool endian_swapped = std::endian::little != std::endian::native;
 
@@ -496,6 +518,7 @@ struct basic_in {
     current.consume(length);
     auto new_region = input_buffer_region<Byte>{{new_begin, new_end}, new_slope_begin};
     auto result = basic_in<byte_type, Context, contiguous>{new_region, rest, new_size_exclude_current, context};
+    result.view_cache = view_cache;
     if (!std::is_constant_evaluated()) {
       assert(std::cmp_equal(result.in_avail(), length));
     }
@@ -815,6 +838,18 @@ constexpr status count_groups(uint32_t input_tag, std::size_t &count, concepts::
   return {};
 }
 
+// Adapt the view only after selecting the wire encoding from the original
+// field type. An empty field needs neither a lookup nor a cache allocation.
+template <typename T>
+constexpr decltype(auto) modifiable_repeated(T &item, auto &archive) {
+  if constexpr (concepts::dynamic_sized_view<T> && !concepts::contiguous_byte_range<T>) {
+    if (!item.empty() && archive.view_cache != nullptr) [[unlikely]] {
+      return detail::arena_vector{item, archive.context, archive.view_cache->get(std::addressof(item))};
+    }
+  }
+  return detail::as_modifiable(archive.context, item);
+}
+
 template <typename Meta, typename Archive, typename Item>
 constexpr status deserialize_packed_repeated_padded(Meta meta, Item &item, Archive &archive, vuint32_t byte_count);
 
@@ -868,7 +903,7 @@ constexpr status deserialize_packed_repeated_unpadded(Meta /*meta*/, Item &item,
     return {};
   }
 
-  decltype(auto) v = detail::as_modifiable(archive.context, item);
+  decltype(auto) v = modifiable_repeated(item, archive);
   if constexpr (requires { v.resize(1); }) {
     [[maybe_unused]] auto old_size = std::ssize(v);
     auto result = deserialize_packed_repeated_with_byte_count<EncodeType>(v, byte_count, archive);
@@ -1017,7 +1052,7 @@ constexpr status deserialize_unpacked_repeated(Meta meta, uint32_t tag, auto &&i
   using type = std::remove_reference_t<decltype(item)>;
   using value_type = type::value_type;
 
-  decltype(auto) v = detail::as_modifiable(archive.context, item);
+  decltype(auto) v = modifiable_repeated(item, archive);
   if (tag_type(tag) !=
       tag_type<std::conditional_t<std::same_as<typename Meta::type, void>, value_type, typename Meta::type>>()) {
     return std::errc::bad_message;
@@ -1050,7 +1085,7 @@ constexpr status deserialize_unpacked_repeated(Meta meta, uint32_t tag, auto &&i
 template <typename Meta>
 constexpr status deserialize_repeated_group(Meta /*meta*/, uint32_t tag, auto &&item,
                                             concepts::is_basic_in auto &archive) {
-  decltype(auto) v = detail::as_modifiable(archive.context, item);
+  decltype(auto) v = modifiable_repeated(item, archive);
 
   std::size_t count = 0;
   if (auto result = count_groups(tag, count, archive); !result.ok()) [[unlikely]] {
@@ -1476,8 +1511,26 @@ template <concepts::contiguous_byte_range Buffer, concepts::is_pb_context Contex
 contiguous_input_archive(const Buffer &, Context &)
     -> contiguous_input_archive<Context, std::ranges::range_value_t<Buffer>>;
 
+status deserialize_with_view_cache(auto &item, auto &archive, std::pmr::memory_resource *resource) {
+  repeated_view_cache cache;
+  cache.resource = resource;
+  archive.view_cache = &cache;
+  const auto result = deserialize(item, archive);
+  archive.view_cache = nullptr;
+  return result;
+}
+
 constexpr status deserialize(auto &item, std::span<const std::byte> buffer, concepts::is_pb_context auto &context) {
   contiguous_input_archive archive{buffer, context};
+  if constexpr (concepts::has_memory_resource<decltype(context)>) {
+    if (!std::is_constant_evaluated()) {
+      if constexpr (has_cache_memory_resource<decltype(context)>) {
+        return deserialize_with_view_cache(item, archive, &context.cache_memory_resource());
+      } else {
+        return deserialize_with_view_cache(item, archive, nullptr);
+      }
+    }
+  }
   return deserialize(item, archive);
 }
 
@@ -1507,7 +1560,11 @@ status deserialize(auto &item, concepts::chunked_byte_range auto const &buffer, 
     constexpr bool is_contiguous = false;
     auto archive = basic_in<std::byte, std::decay_t<decltype(context)>, is_contiguous>(
         std::span{regions.data(), regions.size()}, std::span{patch_buffer.data(), patch_buffer.size()}, context);
-    return deserialize(item, archive);
+    if constexpr (concepts::has_memory_resource<decltype(context)>) {
+      return deserialize_with_view_cache(item, archive, &cache_mr);
+    } else {
+      return deserialize(item, archive);
+    }
   };
 
   if constexpr (has_cache_memory_resource<decltype(context)>) {

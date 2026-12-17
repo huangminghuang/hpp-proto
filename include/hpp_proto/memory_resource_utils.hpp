@@ -22,12 +22,14 @@
 
 #pragma once
 
+#include <algorithm>
 #include <cassert>
 #include <concepts>
 #include <cstring>
 #include <functional>
 #include <hpp_proto/field_types.hpp>
 #include <hpp_proto/recursion.hpp>
+#include <limits>
 #include <memory_resource>
 #include <ranges>
 #include <span>
@@ -234,18 +236,21 @@ auto bit_cast_view(const Bytes &input_range) {
   return bit_cast_view_t<T, Bytes>{input_range};
 }
 
+struct arena_vector_storage {
+  void *data = nullptr;
+  std::size_t capacity = 0;
+};
+
 /// The `arena_vector` class adapts an existing hpp_proto::equality_comparable_span or std::string_view, allowing the
 /// underlying memory to be allocated from a designated memory resource. This memory resource releases the allocated
 /// memory only upon its destruction, similar to std::pmr::monotonic_buffer_resource.
 ///
-/// `arena_vector` will never deallocate its underlying memory in any circumstance; that is, `resize()` and
-/// `push_back()`
-///  will always allocate new memory blocks from the associate memory resource without calling `deallocate()`.
+/// `arena_vector` reuses available capacity and never deallocates earlier blocks. The memory resource owns them.
 ///
 /// WARNING:
 /// `arena_vector` is a specialized adapter for hpp_proto internals and is not a general-purpose vector replacement.
-/// After construction, internal storage pointer `data_` is null until an operation that materializes storage
-/// (`resize`, `reserve`, `assign`, `append`, `append_range`, `push_back`, etc.) runs. Calling read/access APIs that
+/// Unless constructed with a saved nonzero capacity from the same decode, internal storage pointer `data_` is null
+/// until an operation such as `resize`, `reserve` or `push_back` materializes storage. Calling read/access APIs that
 /// use `data_` directly (`data`, `begin/end`, `operator[]`, `front/back`) before storage materialization is undefined
 /// behavior, even if the referenced input view was initially non-empty.
 ///
@@ -271,7 +276,20 @@ public:
   constexpr arena_vector(View &view, MemoryResource &mr) : mr(mr), view_(view) {}
   constexpr arena_vector(View &view, concepts::has_memory_resource auto &ctx)
       : mr(ctx.memory_resource()), view_(view) {}
-  constexpr ~arena_vector() = default;
+  // A field address may be reused (e.g. a replaced oneof or a temporary
+  // map entry). Only reuse the actual block allocated by this decode.
+  constexpr arena_vector(View &view, concepts::has_memory_resource auto &ctx, arena_vector_storage &storage)
+      : mr(ctx.memory_resource()), view_(view), saved_storage_(&storage) {
+    if (storage.data == view.data()) {
+      data_ = static_cast<value_type *>(storage.data);
+      capacity_ = storage.capacity;
+    }
+  }
+  constexpr ~arena_vector() {
+    if (saved_storage_ != nullptr) {
+      *saved_storage_ = {data_, capacity_};
+    }
+  }
   arena_vector(const arena_vector &) = delete;
   arena_vector(arena_vector &&) = delete;
   arena_vector &operator=(const arena_vector &) = delete;
@@ -279,7 +297,8 @@ public:
 
   constexpr void resize(std::size_t n) {
     if (capacity_ < n) [[likely]] {
-      auto new_data = static_cast<value_type *>(mr.allocate(n * sizeof(value_type), alignof(value_type)));
+      const auto new_capacity = capacity_for(n);
+      auto new_data = static_cast<value_type *>(mr.allocate(new_capacity * sizeof(value_type), alignof(value_type)));
       if (view_.size() < n) [[likely]] {
         std::uninitialized_copy(view_.begin(), view_.end(), new_data);
         std::uninitialized_default_construct(new_data + view_.size(), new_data + n);
@@ -287,7 +306,7 @@ public:
         std::uninitialized_copy(view_.begin(), view_.begin() + static_cast<std::ptrdiff_t>(n), new_data);
       }
       data_ = new_data;
-      capacity_ = n;
+      capacity_ = new_capacity;
     } else if (n > view_.size()) {
       std::uninitialized_default_construct(data_ + view_.size(), data_ + n);
     }
@@ -359,10 +378,11 @@ public:
 
   constexpr void reserve(std::size_t n) {
     if (capacity_ < n) {
-      auto new_data = static_cast<value_type *>(mr.allocate(n * sizeof(value_type), alignof(value_type)));
+      const auto new_capacity = capacity_for(n);
+      auto new_data = static_cast<value_type *>(mr.allocate(new_capacity * sizeof(value_type), alignof(value_type)));
       std::ranges::uninitialized_copy(view_, std::span{new_data, n});
       data_ = new_data;
-      capacity_ = n;
+      capacity_ = new_capacity;
       view_ = View{data_, view_.size()};
     }
   }
@@ -386,13 +406,23 @@ private:
   View &view_;
   value_type *data_ = nullptr;
   std::size_t capacity_ = 0;
+  arena_vector_storage *saved_storage_ = nullptr;
+
+  [[nodiscard]] constexpr std::size_t capacity_for(std::size_t n) const {
+    if (saved_storage_ == nullptr) {
+      return n;
+    }
+    constexpr auto max_capacity = std::numeric_limits<std::size_t>::max() / sizeof(value_type);
+    return std::max(n, capacity_ > max_capacity / 2 ? max_capacity : capacity_ * 2);
+  }
 
   constexpr void assign_range_with_size(std::ranges::sized_range auto const &r, std::size_t n) {
     if (capacity_ < n) {
-      auto new_data = static_cast<value_type *>(mr.allocate(n * sizeof(value_type), alignof(value_type)));
+      const auto new_capacity = capacity_for(n);
+      auto new_data = static_cast<value_type *>(mr.allocate(new_capacity * sizeof(value_type), alignof(value_type)));
       std::ranges::uninitialized_copy(r, std::span{new_data, n});
       data_ = new_data;
-      capacity_ = n;
+      capacity_ = new_capacity;
     } else if (view_.data() != r.data()) {
       std::ranges::copy(r, data_);
     }
@@ -404,6 +434,10 @@ private:
 
 template <concepts::dynamic_sized_view View, concepts::has_memory_resource Context>
 arena_vector(View &view, Context &ctx)
+    -> arena_vector<View, std::remove_reference_t<decltype(std::declval<Context>().memory_resource())>>;
+
+template <concepts::dynamic_sized_view View, concepts::has_memory_resource Context>
+arena_vector(View &view, Context &ctx, arena_vector_storage &)
     -> arena_vector<View, std::remove_reference_t<decltype(std::declval<Context>().memory_resource())>>;
 
 constexpr auto as_modifiable(concepts::is_pb_context auto &context, concepts::dynamic_sized_view auto &view) {
