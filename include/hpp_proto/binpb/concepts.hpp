@@ -52,11 +52,11 @@ concept associative_container =
 template <typename T>
 concept tuple = !std::ranges::range<T> && requires(T tuple) { sizeof(std::tuple_size<std::remove_cvref_t<T>>); };
 
+// A derived std::variant supports get_if without specializing variant_size.
 template <typename T>
 concept variant = requires(T variant) {
   variant.index();
   std::get_if<0>(&variant);
-  std::variant_size_v<std::remove_cvref_t<T>>;
 };
 
 template <typename T>

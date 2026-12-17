@@ -719,12 +719,33 @@ struct repeated_group {
 auto pb_meta(const repeated_group &)
     -> std::tuple<hpp_proto::field_meta<1, &repeated_group::repeatedgroup, field_option::group>>;
 
+struct group_range_without_value_type {
+  std::vector<example> elements;
+  auto begin() { return elements.begin(); }
+  auto end() { return elements.end(); }
+  auto size() const { return elements.size(); }
+  void resize(std::size_t n) { elements.resize(n); }
+  example &operator[](std::size_t i) { return elements[i]; }
+};
+
+struct repeated_group_range {
+  group_range_without_value_type groups;
+  using pb_meta = std::tuple<hpp_proto::field_meta<1, &repeated_group_range::groups, field_option::group>>;
+};
+
 const ut::suite test_repeated_group = [] {
   auto encoded = "\x0b\x08\x01\x0c\x0b\x08\x02\x0c"sv;
 
   "repeated_group_case"_test = [&] {
     const repeated_group expected{.repeatedgroup = {{1}, {2}}};
     expect_roundtrip_ok(encoded, expected);
+  };
+
+  "repeated_group_range_without_value_type"_test = [&] {
+    repeated_group_range value;
+    std::pmr::monotonic_buffer_resource arena;
+    ut::expect(ut::fatal(hpp_proto::read_binpb(value, encoded, hpp_proto::alloc_from(arena)).ok()));
+    ut::expect(std::ranges::equal(value.groups, std::array{example{.i = 1}, example{.i = 2}}));
   };
 
   "invalid_repeated_group"_test = [] {
@@ -1157,6 +1178,341 @@ auto pb_meta(const replaced_view &) -> std::tuple<
     hpp_proto::oneof_field_meta<&replaced_view::value, hpp_proto::field_meta<1, 1, field_option::explicit_presence>,
                                 hpp_proto::field_meta<2, 2, field_option::explicit_presence, hpp_proto::vint32_t>>>;
 
+template <typename Payload>
+struct recursive_choice {
+  // Derived variants support std::get but need not specialize std::variant_alternative.
+  struct alternatives : std::variant<std::monostate, hpp_proto::indirect_view<recursive_choice>, Payload> {};
+  alternatives value;
+  using pb_meta = std::tuple<hpp_proto::oneof_field_meta<&recursive_choice::value,
+                                                         hpp_proto::field_meta<1, 1, field_option::explicit_presence>,
+                                                         hpp_proto::field_meta<2, 2, field_option::explicit_presence>>>;
+};
+
+struct repeated_view_batch {
+  std::span<const interleaved_repeated_views> messages;
+  std::span<const interleaved_repeated_views> groups;
+  std::span<const merged_view_envelope> envelopes;
+};
+
+auto pb_meta(const repeated_view_batch &)
+    -> std::tuple<hpp_proto::field_meta<1, &repeated_view_batch::messages>,
+                  hpp_proto::field_meta<2, &repeated_view_batch::groups, field_option::group>,
+                  hpp_proto::field_meta<3, &repeated_view_batch::envelopes>>;
+
+struct repeated_view_maps {
+  using entry = hpp_proto::map_entry<hpp_proto::vint64_t, interleaved_repeated_views>;
+  using map_span = std::span<const std::pair<int32_t, interleaved_repeated_views>>;
+  struct map_view : map_span {
+    using map_span::map_span;
+    using key_type = int32_t;
+    using mapped_type = interleaved_repeated_views;
+  };
+  std::map<int32_t, interleaved_repeated_views> owning;
+  map_span view;
+  map_view keyed_view;
+};
+
+auto pb_meta(const repeated_view_maps &) -> std::tuple<
+    hpp_proto::field_meta<1, &repeated_view_maps::owning, field_option::none, repeated_view_maps::entry>,
+    hpp_proto::field_meta<2, &repeated_view_maps::view, field_option::none, repeated_view_maps::entry>,
+    hpp_proto::field_meta<3, &repeated_view_maps::keyed_view, field_option::none, repeated_view_maps::entry>>;
+
+struct recursive_choice_batch {
+  std::span<const recursive_choice<interleaved_repeated_views>> choices;
+  using pb_meta = std::tuple<hpp_proto::field_meta<1, &recursive_choice_batch::choices>>;
+};
+
+struct repeated_view_batch_map {
+  std::map<int32_t, repeated_view_batch> entries;
+  using entry = hpp_proto::map_entry<hpp_proto::vint64_t, repeated_view_batch>;
+  using pb_meta = std::tuple<hpp_proto::field_meta<1, &repeated_view_batch_map::entries, field_option::none, entry>>;
+};
+
+struct shared_scalar_children {
+  example first;
+  std::optional<example> second;
+  using pb_meta = std::tuple<hpp_proto::field_meta<1, &shared_scalar_children::first>,
+                             hpp_proto::field_meta<2, &shared_scalar_children::second>>;
+};
+
+const ut::suite test_repeated_element_capacity = [] {
+  using namespace boost::ut::operators;
+  using hpp_proto::pb_serializer::can_skip_element_slots;
+  static_assert(can_skip_element_slots<int32_t>());
+  static_assert(can_skip_element_slots<empty>());
+  static_assert(can_skip_element_slots<example>());
+  static_assert(can_skip_element_slots<shared_scalar_children>());
+  static_assert(can_skip_element_slots<string_example<hpp_proto::non_owning_traits>>());
+  static_assert(can_skip_element_slots<bytes_example<hpp_proto::non_owning_traits>>());
+  static_assert(can_skip_element_slots<hpp_proto::map_entry<hpp_proto::vint64_t, std::string_view>::mutable_type>());
+  static_assert(can_skip_element_slots<hpp_proto::map_entry<hpp_proto::vint64_t, nested_example>::mutable_type>());
+  static_assert(can_skip_element_slots<non_owing_nested_example>());
+  static_assert(can_skip_element_slots<doubly_nested_group>());
+  static_assert(!can_skip_element_slots<borrowed_numbers>());
+  static_assert(!can_skip_element_slots<merged_view_envelope>());
+  static_assert(!can_skip_element_slots<replaced_view>());
+  static_assert(!can_skip_element_slots<repeated_view_maps::entry::mutable_type>());
+  static_assert(hpp_proto::concepts::variant<recursive_choice<int32_t>::alternatives>);
+  // A cycle in the first alternative must not hide a repeated field in the second.
+  static_assert(can_skip_element_slots<recursive_choice<nested_example>>());
+  static_assert(!can_skip_element_slots<recursive_choice<interleaved_repeated_views>>());
+
+  "reused_inline_slots_clear_both_capacity_records"_test = [] {
+    using hpp_proto::pb_serializer::repeated_view_cache;
+    static_assert(std::is_constructible_v<repeated_view_cache::element_slots::value_type>);
+    repeated_view_cache cache;
+    repeated_view_cache::element_scope scope{&cache};
+    std::array<int, 2> fields{};
+    for (auto &field : fields) {
+      auto &record = cache.get(&field);
+      record.data = &field;
+      record.capacity = 8;
+    }
+    scope.reset();
+    ut::expect(!scope.slots.has_value());
+    std::array<int, 2> siblings{};
+    for (auto &field : siblings) {
+      const auto &record = cache.get(&field);
+      ut::expect(record.data == nullptr);
+      ut::expect(record.capacity == 0U);
+    }
+    ut::expect(!cache.fields.has_value());
+  };
+
+  "siblings_share_a_scope_but_only_revisited_fields_initialize_slots"_test = [] {
+    using namespace hpp_proto::pb_serializer;
+    // The caller has consumed the first tag. Only the second child has two packed runs.
+    constexpr auto wire = "\x04\x12\x02\x01\x02"
+                          "\x0a\x06\x12\x01\x03\x12\x01\x04"
+                          "\x0a\x03\x12\x01\x05"
+                          "\x0a\x00"sv;
+    std::pmr::monotonic_buffer_resource arena;
+    hpp_proto::pb_context context{hpp_proto::alloc_from(arena)};
+    using input_archive = contiguous_input_archive<decltype(context), char>;
+    struct observed_archive : input_archive {
+      using input_archive::input_archive;
+      std::size_t transitions = 0;
+      void maybe_advance_region() {
+        // Check the scope between siblings, before the next tag resets the slots.
+        ut::expect(ut::fatal(view_cache->current != nullptr));
+        ut::expect(view_cache->current->has_value() == (transitions == 1));
+        ++transitions;
+        input_archive::maybe_advance_region();
+      }
+    };
+    observed_archive archive{wire, context};
+    repeated_view_cache cache;
+    archive.view_cache = &cache;
+    std::vector<interleaved_repeated_views> children(4);
+    std::monostate unknown;
+    using meta = hpp_proto::field_meta<1, &repeated_view_batch::messages>;
+    const auto result = deserialize_unpacked_repeated_elements<interleaved_repeated_views>(
+        meta{}, 0x0a, children, 0, children.size(), unknown, archive);
+    ut::expect(ut::fatal(result.ok()));
+    ut::expect(archive.transitions == 3U);
+    ut::expect(cache.current == nullptr);
+    ut::expect(std::ranges::equal(children[0].numbers, std::array{1, 2}));
+    ut::expect(std::ranges::equal(children[1].numbers, std::array{3, 4}));
+    ut::expect(std::ranges::equal(children[2].numbers, std::array{5}));
+    ut::expect(children[3].numbers.empty());
+  };
+
+  "leaf_runs_and_nested_errors_preserve_the_parent_slots"_test = []<typename T> {
+    using namespace hpp_proto::pb_serializer;
+    std::pmr::monotonic_buffer_resource arena;
+    hpp_proto::pb_context context{hpp_proto::alloc_from(arena)};
+    // The first child revisits a packed field. The second child is truncated.
+    contiguous_input_archive archive{"\x06\x12\x01\x03\x12\x01\x04\x0a\x03\x10"sv, context};
+    repeated_view_cache cache;
+    archive.view_cache = &cache;
+    {
+      auto parent = make_element_scope<merged_view_envelope>(archive);
+      int field = 0;
+      cache.get(&field).capacity = 8;
+      auto leaf = make_element_scope<T>(archive);
+      leaf.reset();
+      ut::expect(cache.current == &parent.slots);
+      ut::expect(cache.get(&field).capacity == 8U);
+
+      std::vector<interleaved_repeated_views> children(2);
+      std::monostate unknown;
+      using meta = hpp_proto::field_meta<1, &repeated_view_batch::messages>;
+      const auto result = deserialize_unpacked_repeated_elements<interleaved_repeated_views>(
+          meta{}, 0x0a, children, 0, children.size(), unknown, archive);
+      ut::expect(result == std::errc::bad_message);
+      ut::expect(std::ranges::equal(children.front().numbers, std::array{3, 4}));
+      ut::expect(cache.current == &parent.slots);
+      ut::expect(cache.get(&field).capacity == 8U);
+      parent.reset();
+      ut::expect(!parent.slots.has_value());
+    }
+    ut::expect(cache.current == nullptr);
+  } | std::tuple<int32_t, example, recursive_choice<nested_example>>{};
+
+  "oneof_after_recursive_alternative_merges_repeated_views_inline"_test = [] {
+    // Follow the recursive alternative, then merge two occurrences of the payload.
+    constexpr auto wire = "\x0a\x0a\x0a\x08\x12\x02\x10\x02\x12\x02\x10\x03"sv;
+    std::pmr::monotonic_buffer_resource arena;
+    counting_memory_resource cache;
+    recursive_choice_batch result;
+    ut::expect(ut::fatal(
+        hpp_proto::read_binpb(result, wire, hpp_proto::alloc_from(arena), hpp_proto::cache_alloc_from(cache)).ok()));
+    ut::expect(ut::fatal(result.choices.size() == 1U));
+    const auto &nested = std::get<1>(result.choices.front().value);
+    ut::expect(std::ranges::equal(std::get<2>(nested->value).numbers, std::array{2, 3}));
+    ut::expect(cache.alloc_calls == 0U);
+  };
+
+  "independent_messages_and_groups_use_inline_capacity"_test = [](bool group) {
+    constexpr std::size_t count = 256;
+    std::string wire;
+    for (std::size_t i = 0; i < count; ++i) {
+      wire += group ? "\x13"sv : "\x0a\x0e"sv;
+      // Both fields are revisited in every child.
+      wire += "\x0a\x02\x08\x01\x12\x01\x02\x0a\x02\x08\x03\x12\x01\x04"sv;
+      if (group) {
+        wire += "\x14"sv;
+      }
+    }
+    std::pmr::monotonic_buffer_resource arena;
+    counting_memory_resource cache;
+    repeated_view_batch batch;
+    ut::expect(ut::fatal(
+        hpp_proto::read_binpb(batch, wire, hpp_proto::alloc_from(arena), hpp_proto::cache_alloc_from(cache)).ok()));
+    const auto elements = group ? batch.groups : batch.messages;
+    ut::expect(elements.size() == count);
+    ut::expect(std::ranges::all_of(elements, [](const auto &element) {
+      return std::ranges::equal(element.children, std::array{example{.i = 1}, example{.i = 3}}) &&
+             std::ranges::equal(element.numbers, std::array{2, 4});
+    }));
+    ut::expect(cache.alloc_calls == 0U);
+  } | std::array{false, true};
+
+  "map_entries_use_inline_capacity"_test = [] {
+    // Each entry merges two occurrences of its message value.
+    constexpr auto wire = "\x0a\x0a\x08\x01\x12\x02\x10\x02\x12\x02\x10\x03"
+                          "\x12\x0a\x08\x04\x12\x02\x10\x05\x12\x02\x10\x06"
+                          "\x1a\x0a\x08\x07\x12\x02\x10\x08\x12\x02\x10\x09"sv;
+    std::pmr::monotonic_buffer_resource arena;
+    counting_memory_resource cache;
+    repeated_view_maps maps;
+    ut::expect(ut::fatal(
+        hpp_proto::read_binpb(maps, wire, hpp_proto::alloc_from(arena), hpp_proto::cache_alloc_from(cache)).ok()));
+    ut::expect(ut::fatal(maps.owning.contains(1)));
+    ut::expect(std::ranges::equal(maps.owning.at(1).numbers, std::array{2, 3}));
+    ut::expect(ut::fatal(maps.view.size() == 1U));
+    ut::expect(maps.view.front().first == 4);
+    ut::expect(std::ranges::equal(maps.view.front().second.numbers, std::array{5, 6}));
+    ut::expect(ut::fatal(maps.keyed_view.size() == 1U));
+    ut::expect(maps.keyed_view.front().first == 7);
+    ut::expect(std::ranges::equal(maps.keyed_view.front().second.numbers, std::array{8, 9}));
+    ut::expect(cache.alloc_calls == 0U);
+  };
+
+  "consecutive_map_entries_start_with_fresh_slots"_test = [] {
+    // The first entry fills both slots. The next entry revisits a third field
+    // in the same temporary map entry and must not spill to the fallback cache.
+    constexpr auto wire = "\x0a\x0e\x08\x01\x12\x04\x0a\x00\x13\x14\x12\x04\x0a\x00\x13\x14"
+                          "\x0a\x0a\x08\x02\x12\x02\x1a\x00\x12\x02\x1a\x00"sv;
+    std::pmr::monotonic_buffer_resource arena;
+    counting_memory_resource cache;
+    repeated_view_batch_map batch;
+    ut::expect(ut::fatal(
+        hpp_proto::read_binpb(batch, wire, hpp_proto::alloc_from(arena), hpp_proto::cache_alloc_from(cache)).ok()));
+    ut::expect(batch.entries.at(1).messages.size() == 2U);
+    ut::expect(batch.entries.at(1).groups.size() == 2U);
+    ut::expect(batch.entries.at(2).envelopes.size() == 2U);
+    ut::expect(cache.alloc_calls == 0U);
+  };
+
+  "singular_merges_keep_inline_and_overflow_capacity_across_grandchildren"_test = [](bool overflow) {
+    constexpr std::size_t count = 8;
+    std::string element;
+    for (std::size_t i = 0; i < count; ++i) {
+      element += "\x0a\x06\x0a\x02\x08\x01\x10\x02"sv; // nested { children { i: 1 } numbers: 2 }
+      if (overflow) {
+        element += "\x13\x0b\x08\x03\x0c\x14"sv; // group { children { i: 3 } }
+      }
+    }
+    const std::string wire = std::string{'\x1a', static_cast<char>(element.size())} + element;
+    std::pmr::monotonic_buffer_resource arena;
+    counting_memory_resource objects;
+    objects.upstream = &arena;
+    counting_memory_resource cache;
+    repeated_view_batch batch;
+    ut::expect(ut::fatal(
+        hpp_proto::read_binpb(batch, wire, hpp_proto::alloc_from(objects), hpp_proto::cache_alloc_from(cache)).ok()));
+    ut::expect(ut::fatal(batch.envelopes.size() == 1U));
+    const auto &value = batch.envelopes.front();
+    ut::expect(ut::fatal(value.nested.has_value()));
+    ut::expect(value.nested->children.size() == count);
+    ut::expect(value.nested->numbers.size() == count);
+    ut::expect(value.group.children.size() == (overflow ? count : 0U));
+    ut::expect((cache.alloc_calls > 0U) == overflow);
+    ut::expect(cache.alloc_calls == cache.dealloc_calls);
+    // Geometric growth takes 1 + 2 + 4 + 8 elements per field, including retired blocks.
+    const auto bytes_per_run = sizeof(example) + sizeof(int32_t) + (overflow ? sizeof(example) : 0U);
+    ut::expect(objects.allocated_bytes < sizeof(merged_view_envelope) + 2 * count * bytes_per_run);
+  } | std::array{false, true};
+};
+
+struct repeated_word_views {
+  std::span<const std::string_view> words;
+  std::int32_t suffix = 0;
+  using pb_meta =
+      std::tuple<hpp_proto::field_meta<1, &repeated_word_views::words>,
+                 hpp_proto::field_meta<2, &repeated_word_views::suffix, field_option::none, hpp_proto::vint64_t>>;
+};
+
+struct repeated_byte_views {
+  std::span<const hpp_proto::bytes_view> parts;
+  int32_t suffix = 0;
+  using pb_meta =
+      std::tuple<hpp_proto::field_meta<1, &repeated_byte_views::parts>,
+                 hpp_proto::field_meta<2, &repeated_byte_views::suffix, field_option::none, hpp_proto::vint64_t>>;
+};
+
+struct word_list {
+  std::span<const std::string_view> words;
+  using pb_meta = std::tuple<hpp_proto::field_meta<1, &word_list::words>>;
+};
+
+struct word_list_envelope {
+  word_list nested;
+  std::string_view suffix;
+  using pb_meta = std::tuple<hpp_proto::field_meta<1, &word_list_envelope::nested>,
+                             hpp_proto::field_meta<2, &word_list_envelope::suffix>>;
+};
+
+struct high_numbered_word_views {
+  std::span<const std::string_view> words;
+  std::string_view suffix;
+  using pb_meta = std::tuple<hpp_proto::field_meta<16, &high_numbered_word_views::words>,
+                             hpp_proto::field_meta<32, &high_numbered_word_views::suffix>>;
+};
+
+struct append_only_unknown_traits : hpp_proto::default_traits {
+  struct unknown_fields_range_t : std::vector<std::byte> {
+    void resize(std::size_t) = delete;
+    void append_raw_data(std::span<const std::byte> bytes) { insert(end(), bytes.begin(), bytes.end()); }
+  };
+};
+
+struct append_only_unknown_message {
+  hpp_proto::pb_unknown_fields<append_only_unknown_traits> unknown_fields_;
+  using pb_meta = std::tuple<hpp_proto::field_meta<UINT32_MAX, &append_only_unknown_message::unknown_fields_>>;
+};
+
+struct mixed_repeated_views {
+  std::span<const int32_t> numbers;
+  std::span<const uint32_t> fixed;
+  std::span<const int32_t> high;
+  using pb_meta =
+      std::tuple<hpp_proto::field_meta<1, &mixed_repeated_views::numbers, field_option::none, hpp_proto::vint64_t>,
+                 hpp_proto::field_meta<2, &mixed_repeated_views::fixed, field_option::is_packed>,
+                 hpp_proto::field_meta<17, &mixed_repeated_views::high, field_option::none, hpp_proto::vint64_t>>;
+};
+
 const ut::suite test_repeated_view_allocation_growth = [] {
   using namespace boost::ut::operators;
   "lazy_tracking_table_is_only_allocated_on_revisit"_test = [] {
@@ -1274,6 +1630,196 @@ const ut::suite test_repeated_view_allocation_growth = [] {
     ut::expect(std::ranges::equal(view.packed_repeated_field, owning.packed_repeated_field));
     ut::expect(view.foreign_enum_field == owning.foreign_enum_field);
     ut::expect(resource.allocated_bytes < 8 * 1536 * sizeof(ForeignEnum));
+  } | std::array{false, true};
+
+  "short_repeated_fields_fall_back_at_the_first_unconfirmed_value"_test = [](bool chunked) {
+    std::string prefix;
+    for (int i = 0; i < 12; ++i) {
+      prefix += "\x0a\x01x"sv;
+    }
+    for (const auto tail : {"\x0a\x00"sv, "\x0a\x81\x00y"sv, "\x8a\x00\x01y"sv, "\x0a\x01y\x10\x07"sv, "\x0a"sv,
+                            "\x0a\x80"sv, "\x0a\x02y"sv}) {
+      const auto wire = prefix + std::string{tail};
+      std::pmr::monotonic_buffer_resource arena;
+      repeated_word_views value;
+      auto decode = [&](const auto &input) {
+        return hpp_proto::read_binpb(value, input, hpp_proto::alloc_from(arena));
+      };
+      std::vector<std::span<const char>> chunks;
+      for (const char &byte : wire) {
+        chunks.emplace_back(&byte, 1);
+      }
+      const auto result = chunked ? decode(chunks) : decode(wire);
+      if (tail == "\x0a"sv || tail == "\x0a\x80"sv || tail == "\x0a\x02y"sv) {
+        ut::expect(!result.ok());
+        continue;
+      }
+      ut::expect(ut::fatal(result.ok()));
+      ut::expect(ut::fatal(value.words.size() == 13U));
+      ut::expect(std::ranges::all_of(value.words.first(12), [](std::string_view s) { return s == "x"sv; }));
+      ut::expect(value.words.back() == (tail == "\x0a\x00"sv ? ""sv : "y"sv));
+      ut::expect(value.suffix == (tail.ends_with("\x10\x07"sv) ? 7 : 0));
+    }
+  } | std::array{false, true};
+
+  "repeated_bytes_cross_the_single_byte_length_boundary"_test = [](bool padded) {
+    // Fill payloads with tag and continuation bytes so a wrong skip is visible.
+    const std::string short_part(127, '\x0a');
+    const std::string long_part(128, '\x80');
+    std::string wire{"\x0a\x01x\x0a\x7f"sv};
+    wire += short_part;
+    wire += "\x0a\x80\x01"sv;
+    wire += long_part;
+    wire += "\x0a\x01y\x10\x07"sv;
+    const auto size = wire.size();
+    if (padded) {
+      wire.append(16, '\0');
+    }
+    const std::string_view input{wire.data(), size};
+    std::pmr::monotonic_buffer_resource arena;
+    repeated_byte_views value;
+    const auto alloc = hpp_proto::alloc_from(arena);
+    const auto result = padded ? hpp_proto::read_binpb(value, input, alloc, hpp_proto::padded_input)
+                               : hpp_proto::read_binpb(value, input, alloc);
+    ut::expect(ut::fatal(result.ok()));
+    ut::expect(ut::fatal(value.parts.size() == 4U));
+    ut::expect(std::ranges::equal(value.parts[0], "x"_bytes));
+    ut::expect(std::ranges::equal(value.parts[1], std::as_bytes(std::span{short_part})));
+    ut::expect(std::ranges::equal(value.parts[2], std::as_bytes(std::span{long_part})));
+    ut::expect(std::ranges::equal(value.parts[3], "y"_bytes));
+    ut::expect(value.suffix == 7);
+  } | std::array{false, true};
+
+  "single_run_of_scalar_children_uses_one_allocation"_test = [] {
+    std::string wire;
+    constexpr int32_t count = 16;
+    for (int32_t i = 1; i <= count; ++i) {
+      wire += "\x0a\x02\x08"sv;
+      wire.push_back(static_cast<char>(i));
+    }
+    wire += "\x18\x07"sv;
+
+    std::pmr::monotonic_buffer_resource arena;
+    counting_memory_resource objects;
+    objects.upstream = &arena;
+    counting_memory_resource cache;
+    interleaved_repeated_views value;
+    ut::expect(ut::fatal(
+        hpp_proto::read_binpb(value, wire, hpp_proto::alloc_from(objects), hpp_proto::cache_alloc_from(cache)).ok()));
+    ut::expect(std::ranges::equal(value.children, std::views::iota(1, count + 1), {}, &example::i));
+    ut::expect(value.separator == 7);
+    ut::expect(objects.alloc_calls == 1U);
+    ut::expect(objects.allocated_bytes == count * sizeof(example));
+    ut::expect(cache.alloc_calls == 0U);
+  };
+
+  "short_repeated_fields_stop_at_nested_message_boundary"_test = [](bool truncated) {
+    std::string wire{truncated ? "\x0a\x25"sv : "\x0a\x24"sv};
+    for (int i = 0; i < 12; ++i) {
+      wire += "\x0a\x01x"sv;
+    }
+    if (truncated) {
+      wire += "\x0a"sv;
+    }
+    // The parent's tag would be a valid 18-byte length if the child read past its end.
+    wire += "\x12\x11"
+            "abcdefghijklmnopq"sv;
+    std::pmr::monotonic_buffer_resource arena;
+    word_list_envelope value;
+    const auto result = hpp_proto::read_binpb(value, wire, hpp_proto::alloc_from(arena));
+    if (truncated) {
+      ut::expect(!result.ok());
+    } else {
+      ut::expect(ut::fatal(result.ok()));
+      ut::expect(value.nested.words.size() == 12U);
+      ut::expect(value.suffix == "abcdefghijklmnopq"sv);
+    }
+  } | std::array{false, true};
+
+  "short_repeated_fields_with_two_byte_tags"_test = [] {
+    std::string prefix;
+    for (int i = 0; i < 12; ++i) {
+      prefix += "\x82\x01\x01x"sv;
+    }
+    // Field 32 shares the first tag byte with field 16.
+    for (const auto tail : {"\x82\x01\x01y"sv, "\x82\x81\x00\x01y"sv, "\x82\x01\x81\x00y"sv,
+                            "\x82\x01\x01y\x82\x02\x01z"sv, "\x82"sv, "\x82\x01"sv, "\x82\x01\x02y"sv}) {
+      const auto wire = prefix + std::string{tail};
+      std::pmr::monotonic_buffer_resource arena;
+      high_numbered_word_views value;
+      const auto result = hpp_proto::read_binpb(value, wire, hpp_proto::alloc_from(arena));
+      if (tail.size() < 4 || tail == "\x82\x01\x02y"sv) {
+        ut::expect(!result.ok());
+        continue;
+      }
+      ut::expect(ut::fatal(result.ok()));
+      ut::expect(ut::fatal(value.words.size() == 13U));
+      ut::expect(value.words.back() == "y"sv);
+      ut::expect(value.suffix == (tail.ends_with('z') ? "z"sv : ""sv));
+    }
+  };
+
+  "append_only_unknown_fields_preserve_wire_bytes"_test = [] {
+    constexpr auto wire = "\x08\x07\x12\x01x"_bytes;
+    append_only_unknown_message value;
+    ut::expect(ut::fatal(hpp_proto::read_binpb(value, std::span<const std::byte>{wire}).ok()));
+    ut::expect(std::ranges::equal(value.unknown_fields_.fields, std::span<const std::byte>{wire}));
+  };
+
+  "arena_vector_publishes_capacity_on_storage_changes"_test = [] {
+    const std::array<int32_t, 3> borrowed = {1, 2, 3};
+    // A span-derived view can use a narrower size type than the adapter.
+    struct narrow_view : std::span<const int32_t> {
+      using span::span;
+      [[nodiscard]] constexpr std::uint32_t size() const noexcept { return static_cast<std::uint32_t>(span::size()); }
+    };
+    narrow_view view{borrowed};
+    std::pmr::monotonic_buffer_resource arena;
+    hpp_proto::pb_context context{hpp_proto::alloc_from(arena)};
+    hpp_proto::detail::arena_vector_storage storage;
+    auto adapter = hpp_proto::detail::arena_vector{view, context, storage};
+    static_assert(std::is_trivially_destructible_v<decltype(adapter)>);
+    adapter.resize(2);
+    ut::expect(std::ranges::equal(view, std::array{1, 2}));
+    ut::expect(view.data() != borrowed.data());
+    ut::expect(storage.data == view.data() && storage.capacity == 2U);
+    adapter.reserve(4);
+    ut::expect(storage.data == view.data() && storage.capacity == 4U);
+    const auto *reserved = view.data();
+    adapter.resize(3);
+    adapter[2] = 7;
+    ut::expect(view.data() == reserved && storage.capacity == 4U);
+    ut::expect(std::ranges::equal(view, std::array{1, 2, 7}));
+    const std::array replacement = {7, 8, 9, 10, 11};
+    adapter.assign_range(replacement);
+    ut::expect(std::ranges::equal(view, replacement));
+    ut::expect(storage.data == view.data() && storage.capacity >= replacement.size());
+    adapter.clear();
+    ut::expect(view.empty() && storage.data == nullptr && storage.capacity == 0U);
+    ut::expect(std::ranges::equal(borrowed, std::array{1, 2, 3}));
+  };
+
+  "repeated_views_accept_mixed_tag_lengths_and_fixed_runs"_test = [](bool chunked) {
+    // The second occurrence of field 1 has an overlong tag. Field 17 needs two bytes.
+    constexpr auto wire = "\x08\x01\x88\x00\x02\x08\x03"
+                          "\x12\x08\x01\x00\x00\x00\x02\x00\x00\x00"
+                          "\x88\x01\x04\x88\x01\x05"
+                          "\x12\x04\x03\x00\x00\x00"sv;
+    std::pmr::monotonic_buffer_resource arena;
+    mixed_repeated_views value;
+    auto decode = [&](const auto &data) { return hpp_proto::read_binpb(value, data, hpp_proto::alloc_from(arena)); };
+    if (chunked) {
+      std::vector<std::span<const char>> chunks;
+      for (const char &byte : wire) {
+        chunks.emplace_back(&byte, 1);
+      }
+      ut::expect(ut::fatal(decode(chunks).ok()));
+    } else {
+      ut::expect(ut::fatal(decode(wire).ok()));
+    }
+    ut::expect(std::ranges::equal(value.numbers, std::array{1, 2, 3}));
+    ut::expect(std::ranges::equal(value.fixed, std::array{1U, 2U, 3U}));
+    ut::expect(std::ranges::equal(value.high, std::array{4, 5}));
   } | std::array{false, true};
 
   "arena_vector_untracked_growth_remains_exact"_test = [] {
@@ -1590,6 +2136,8 @@ auto pb_meta(const oneof_example &) -> std::tuple<
                                 hpp_proto::field_meta<3, 3, field_option::explicit_presence>,
                                 hpp_proto::field_meta<4, 4, field_option::explicit_presence>>>;
 
+static_assert(hpp_proto::pb_serializer::can_skip_element_slots<oneof_example>());
+
 const ut::suite test_oneof = [] {
   "empty_oneof_example"_test = [] { expect_roundtrip_ok(""sv, oneof_example{}); };
 
@@ -1668,6 +2216,9 @@ auto pb_meta(const closed_enum_extension_child<Traits> &)
     -> std::tuple<hpp_proto::field_meta<1, &closed_enum_extension_child<Traits>::foreign_enum_field,
                                         field_option::explicit_presence | field_option::closed_enum>,
                   hpp_proto::field_meta<UINT32_MAX, &closed_enum_extension_child<Traits>::unknown_fields_>>;
+
+static_assert(
+    hpp_proto::pb_serializer::can_skip_element_slots<closed_enum_extension_child<hpp_proto::non_owning_traits>>());
 
 template <typename Child>
 struct optional_extension_child {
@@ -2014,6 +2565,8 @@ auto pb_meta(const recursive_type1<Traits> &)
     -> std::tuple<hpp_proto::field_meta<1, &recursive_type1<Traits>::child>,
                   hpp_proto::field_meta<2, &recursive_type1<Traits>::payload, field_option::none, hpp_proto::vint64_t>>;
 
+static_assert(hpp_proto::pb_serializer::can_skip_element_slots<recursive_type1<hpp_proto::non_owning_traits>>());
+
 #if !defined(_MSC_VER) || defined(__clang__)
 // Native MSVC 19.51 ICEs in its constexpr evaluator when this recursive serializer path is instantiated.
 inline constexpr recursive_type1<hpp_proto::non_owning_traits> constexpr_recursive_child{nullptr, 2};
@@ -2039,6 +2592,8 @@ template <typename Traits>
 auto pb_meta(const recursive_type2<Traits> &)
     -> std::tuple<hpp_proto::field_meta<1, &recursive_type2<Traits>::children, field_option::none>,
                   hpp_proto::field_meta<2, &recursive_type2<Traits>::payload, field_option::none, hpp_proto::vint64_t>>;
+
+static_assert(!hpp_proto::pb_serializer::can_skip_element_slots<recursive_type2<hpp_proto::non_owning_traits>>());
 
 const ut::suite recursive_types = [] {
   using namespace boost::ut;

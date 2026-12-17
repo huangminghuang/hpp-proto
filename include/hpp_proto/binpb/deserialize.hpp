@@ -22,9 +22,16 @@
 
 #pragma once
 
+#include <algorithm>
+#include <array>
 #include <cstddef>
 #include <map>
 #include <optional>
+#include <tuple>
+#include <type_traits>
+#include <utility>
+#include <variant>
+#include <vector>
 
 #include <hpp_proto/binpb/concepts.hpp>
 #include <hpp_proto/binpb/meta.hpp>
@@ -54,14 +61,63 @@ constexpr void materialize_for_search(auto &range) {
   }
 }
 
+// Keep the slot complete when Clang with libstdc++ checks whether
+// optional::emplace can default-construct the array.
+struct repeated_view_slot {
+  const void *field = nullptr;
+  detail::arena_vector_storage storage;
+};
+
 // A singular child can be merged by several recursive calls. Keep the table
 // for one top-level decode and share it across input splits and groups.
 struct repeated_view_cache {
-  std::pmr::memory_resource *resource = nullptr;
+  // Siblings reuse one scope. Only a revisited field needs capacity records,
+  // which the element shares with its singular descendants until it is complete.
+  using element_slots = std::optional<std::array<repeated_view_slot, 2>>;
+
+  struct element_scope {
+    element_slots slots;
+    repeated_view_cache *cache;
+    element_slots *parent;
+
+    constexpr explicit element_scope(repeated_view_cache *owner) noexcept
+        : cache(owner), parent(owner != nullptr ? std::exchange(owner->current, &slots) : nullptr) {}
+    constexpr ~element_scope() {
+      if (cache != nullptr) {
+        cache->current = parent;
+      }
+    }
+    constexpr void reset() noexcept { slots.reset(); }
+    element_scope(const element_scope &) = delete;
+    element_scope &operator=(const element_scope &) = delete;
+    element_scope(element_scope &&) = delete;
+    element_scope &operator=(element_scope &&) = delete;
+  };
+
+  // Initialize only the cache metadata. GCC otherwise clears the entire
+  // disengaged fallback buffer even when no field is revisited.
+  explicit repeated_view_cache(std::pmr::memory_resource *mr = nullptr) noexcept : resource(mr) {}
+
+  element_slots *current = nullptr;
+  std::pmr::memory_resource *resource;
   std::optional<default_cache_memory_resource<>> fallback;
   std::optional<std::pmr::map<const void *, detail::arena_vector_storage>> fields;
 
   detail::arena_vector_storage &get(const void *field) {
+    if (current != nullptr) {
+      if (!current->has_value()) {
+        auto &entry = current->emplace().front();
+        entry.field = field;
+        return entry.storage;
+      }
+      for (auto &entry : **current) {
+        if (entry.field == nullptr || entry.field == field) {
+          entry.field = field;
+          return entry.storage;
+        }
+      }
+    }
+    // Keep overflow records stable while nested elements decode.
     if (!fields) {
       if (resource == nullptr) {
         resource = &fallback.emplace().memory_resource();
@@ -71,6 +127,82 @@ struct repeated_view_cache {
     return (*fields)[field];
   }
 };
+
+// A singular descendant can merge repeated views into the current element.
+// Visit each message type once, even across cycles and shared submessages.
+struct element_slot_check {
+  template <typename>
+  static constexpr char type_tag{};
+  std::vector<const char *> visited;
+
+  template <typename Element, typename Meta>
+  using field_type = std::remove_cvref_t<decltype(Meta::get(std::declval<Element &>()))>;
+
+  template <typename Element, typename Meta>
+  constexpr bool check_field() {
+    if constexpr (concepts::is_oneof_field_meta<Meta>) {
+      using field = field_type<Element, Meta>;
+      // Alternative zero is the unset state.
+      return [&]<std::size_t... I>(std::index_sequence<I...>) {
+        return (check<std::remove_cvref_t<decltype(std::get<I + 1>(std::declval<field &>()))>>() && ...);
+      }(std::make_index_sequence<std::tuple_size_v<typename Meta::alternatives_meta>>{});
+    } else if constexpr (Meta::number == UINT32_MAX) {
+      return true; // unknown fields are handled separately
+    } else {
+      return check<field_type<Element, Meta>>();
+    }
+  }
+
+  template <typename T>
+  constexpr bool check() {
+    if constexpr (concepts::singular<T>) {
+      return true;
+    } else if constexpr (concepts::optional<T> || concepts::indirect<T> || concepts::indirect_view<T>) {
+      return check<typename T::value_type>();
+    } else if constexpr (concepts::has_meta<T>) {
+      if (std::ranges::find(visited, &type_tag<T>) != visited.end()) {
+        return true;
+      }
+      visited.push_back(&type_tag<T>);
+      using fields = util::meta_of<T>::type;
+      return [&]<std::size_t... I>(std::index_sequence<I...>) {
+        return (check_field<T, std::tuple_element_t<I, fields>>() && ...);
+      }(std::make_index_sequence<std::tuple_size_v<fields>>{});
+    }
+    return false; // repeated fields and unrecognized types
+  }
+
+  // MSVC rejects the temporary traversal in the requires expression below.
+  // Finish its construction and destruction inside constant evaluation.
+  template <typename Element>
+  static consteval bool evaluate() {
+    element_slot_check traversal;
+    return traversal.check<Element>();
+  }
+};
+
+template <typename Element>
+consteval bool can_skip_element_slots() {
+  // Keep slots if a large schema exceeds the compiler's constant evaluation
+  // limits. The optimization requires a successful, true constant expression.
+  return requires { typename std::enable_if_t<element_slot_check::evaluate<Element>()>; };
+}
+
+template <typename Element, typename Context>
+concept needs_element_slots =
+    concepts::has_memory_resource<Context> && concepts::has_meta<Element> && (!can_skip_element_slots<Element>());
+
+template <typename Element>
+constexpr auto make_element_scope(auto &archive) {
+  if constexpr (needs_element_slots<Element, decltype(archive.context)>) {
+    return repeated_view_cache::element_scope{archive.view_cache};
+  } else {
+    struct no_slots {
+      static constexpr void reset() noexcept {}
+    };
+    return no_slots{};
+  }
+}
 
 template <typename T>
 struct input_span {
@@ -377,7 +509,13 @@ struct basic_in {
 
     auto old_size = item.size();
     auto new_size = old_size + n;
-    if constexpr (requires { item.append_raw_data(std::span<byte_type>{}); } && !requires_byteswap) {
+    // For contiguous fixed-width values, resize and copy once. Appending
+    // separate regions still benefits from reserving the entire run first.
+    constexpr bool direct_copy = contiguous && requires {
+      item.resize(new_size);
+      { item.data() } -> std::same_as<value_type *>;
+    };
+    if constexpr (requires { item.append_raw_data(std::span<byte_type>{}); } && !requires_byteswap && !direct_copy) {
       return do_deserialize_packed_append_raw<value_type>(n, item, nbytes, new_size);
     } else {
       return do_deserialize_packed_resize<value_type>(n, item, old_size, new_size, nbytes);
@@ -801,8 +939,47 @@ constexpr std::optional<std::size_t> count_packed_elements(uint32_t length, conc
   }
 }
 
-constexpr status count_unpacked_elements(uint32_t input_tag, std::size_t &count, concepts::is_basic_in auto &archive) {
+// The first tag was already read. Return true only at the exact end of
+// the message. Otherwise leave the current length for the general parser.
+template <typename Byte, std::size_t N>
+constexpr bool count_short_delimited_run(const std::array<Byte, N> &tag, std::size_t &count,
+                                         input_buffer_region<Byte> &bytes) {
+  while (!bytes.empty()) {
+    const auto length = std::bit_cast<std::uint8_t>(*bytes.data());
+    const auto width = std::size_t{length} + 1;
+    if (length >= varint_continue_bit || bytes.size() < width) [[unlikely]] {
+      break;
+    }
+    if (bytes.size() == width) [[unlikely]] {
+      ++count;
+      return true;
+    }
+    if (bytes.size() - width < N || !std::ranges::equal(bytes.subspan(width, N), tag)) [[unlikely]] {
+      break;
+    }
+    ++count;
+    bytes.consume(width + N);
+  }
+  return false;
+}
+
+// Dynamic schemas use the generic loop. Static schemas know the canonical
+// tag bytes at compile time, including for multi-byte field numbers.
+template <uint32_t ExpectedTag = 0, concepts::is_basic_in Archive>
+constexpr status count_unpacked_elements(uint32_t input_tag, std::size_t &count, Archive &archive) {
   auto new_archive = archive.copy();
+  if constexpr (Archive::contiguous && tag_type(ExpectedTag) == wire_type::length_delimited) {
+    constexpr auto tag = [] {
+      std::array<typename Archive::byte_type, varint_size(ExpectedTag)> bytes{};
+      (void)unchecked_pack_varint(vuint32_t{ExpectedTag}, bytes.data());
+      return bytes;
+    }();
+    if (count_short_delimited_run(tag, count, new_archive.current)) {
+      return {};
+    }
+    // A skipped tag can end in the final region's unpadded tail.
+    new_archive.maybe_advance_region();
+  }
   // NOLINTNEXTLINE(cppcoreguidelines-avoid-do-while)
   do {
     if (auto result = do_skip_field(input_tag, new_archive); !result.ok()) {
@@ -903,6 +1080,14 @@ constexpr status deserialize_packed_repeated_unpadded(Meta /*meta*/, Item &item,
     return {};
   }
 
+  // Keep the first packed run separate from the capacity lookup and growth
+  // path. Closed enums still need the filtering pass below.
+  if constexpr (concepts::dynamic_sized_view<Item> && !concepts::contiguous_byte_range<Item> && !Meta::closed_enum()) {
+    if (item.empty()) [[likely]] {
+      return deserialize_packed_repeated_with_byte_count<EncodeType>(detail::as_modifiable(archive.context, item),
+                                                                     byte_count, archive);
+    }
+  }
   decltype(auto) v = modifiable_repeated(item, archive);
   if constexpr (requires { v.resize(1); }) {
     [[maybe_unused]] auto old_size = std::ssize(v);
@@ -979,28 +1164,27 @@ struct deserialize_element_type<MetaType, ValueType> {
   using type = MetaType::mutable_type;
 };
 
-template <typename Meta, typename V, typename UnknownFields, typename Archive>
+template <typename Element, typename Meta, typename V, typename UnknownFields, typename Archive>
 constexpr status deserialize_unpacked_sequence_element(Meta meta, uint32_t tag, V &v, std::size_t index,
                                                        UnknownFields &unknown_fields, Archive &archive) {
   using type = std::remove_reference_t<V>;
   using value_type = type::value_type;
-  using element_type = deserialize_element_type<typename Meta::type, value_type>::type;
 
   auto deserialize_element = [&](auto &element) {
-    if constexpr (concepts::has_meta<element_type>) {
+    if constexpr (concepts::has_meta<Element>) {
       return deserialize_sized(element, archive);
     } else {
       return deserialize_field(element, meta, tag, archive, unknown_fields);
     }
   };
 
-  if constexpr (std::same_as<element_type, value_type> && !meta.closed_enum()) {
+  if constexpr (std::same_as<Element, value_type> && !meta.closed_enum()) {
     if (auto result = deserialize_element(v[index]); !result.ok()) [[unlikely]] {
       return result;
     }
     return {};
   } else {
-    element_type element;
+    Element element;
     if (auto result = deserialize_element(element); !result.ok()) [[unlikely]] {
       return result;
     }
@@ -1018,68 +1202,81 @@ constexpr status deserialize_unpacked_sequence_element(Meta meta, uint32_t tag, 
   }
 }
 
-template <typename Meta>
+// The counting pass already validated this tag. Check the actual wire byte
+// because a small field number may also use a non-minimal encoding.
+constexpr void consume_repeated_tag(concepts::is_basic_in auto &archive) {
+  archive.maybe_advance_region();
+  if (std::bit_cast<std::int8_t>(*archive.data()) >= 0) [[likely]] {
+    archive.current.consume(1);
+  } else {
+    (void)archive.read_tag();
+  }
+}
+
+template <typename Element, typename Meta>
 constexpr status deserialize_unpacked_repeated_elements(Meta meta, uint32_t tag, auto &v, std::size_t old_size,
                                                         std::size_t new_size, auto &unknown_fields,
                                                         concepts::is_basic_in auto &archive) {
-  using type = std::remove_reference_t<decltype(v)>;
+  auto scope = make_element_scope<Element>(archive);
   [[maybe_unused]] auto hint = v.end();
-
   for (auto i = old_size; i < new_size; ++i) {
-    if constexpr (concepts::associative_container<type>) {
+    if constexpr (concepts::associative_container<decltype(v)>) {
       if (auto result = deserialize_unpacked_associative_element(meta, v, hint, archive); !result.ok()) {
         return result;
       }
     } else {
-      if (auto result = deserialize_unpacked_sequence_element(meta, tag, v, i, unknown_fields, archive); !result.ok()) {
+      if (auto result = deserialize_unpacked_sequence_element<Element>(meta, tag, v, i, unknown_fields, archive);
+          !result.ok()) {
         return result;
       }
     }
-
     if (i < new_size - 1) {
-      // no error handling here, because `count_unpacked_elements()` already checked the tag
-      archive.maybe_advance_region();
-      (void)archive.read_tag();
+      consume_repeated_tag(archive);
+      scope.reset();
     }
   }
-
   return {};
 }
 
 template <typename Meta>
 constexpr status deserialize_unpacked_repeated(Meta meta, uint32_t tag, auto &&item,
                                                concepts::is_basic_in auto &archive, auto &unknown_fields) {
-  using type = std::remove_reference_t<decltype(item)>;
-  using value_type = type::value_type;
+  using value_type = std::remove_reference_t<decltype(item)>::value_type;
 
   decltype(auto) v = modifiable_repeated(item, archive);
-  if (tag_type(tag) !=
-      tag_type<std::conditional_t<std::same_as<typename Meta::type, void>, value_type, typename Meta::type>>()) {
+  using encoding = std::conditional_t<std::same_as<typename Meta::type, void>, value_type, typename Meta::type>;
+  constexpr auto expected_tag = make_tag<encoding>(meta).value;
+  if (tag != expected_tag) {
     return std::errc::bad_message;
   }
 
   std::size_t count = 0;
-  if (auto result = count_unpacked_elements(tag, count, archive); !result.ok()) [[unlikely]] {
+  if (auto result = count_unpacked_elements<expected_tag>(tag, count, archive); !result.ok()) [[unlikely]] {
     return result;
   }
   auto old_size = item.size();
   const std::size_t new_size = item.size() + count;
 
-  if constexpr (concepts::associative_container<type>) {
-    if constexpr (concepts::reservable_flat_map<type>) {
+  // A map view is filled through its sequence adapter, even if the view exposes a key_type.
+  using container_type = std::remove_reference_t<decltype(v)>;
+  if constexpr (concepts::associative_container<container_type>) {
+    if constexpr (concepts::reservable_flat_map<container_type>) {
       reserve(v, new_size);
     } else if constexpr (requires { v.reserve(new_size); }) {
       v.reserve(new_size);
     }
+    return deserialize_unpacked_repeated_elements<typename Meta::type::mutable_type>(meta, tag, v, old_size, new_size,
+                                                                                     unknown_fields, archive);
   } else {
     if constexpr (meta.closed_enum()) {
       v.reserve(new_size);
     } else if constexpr (requires { v.resize(new_size); }) {
       v.resize(new_size);
     }
+    using element_type = deserialize_element_type<typename Meta::type, value_type>::type;
+    return deserialize_unpacked_repeated_elements<element_type>(meta, tag, v, old_size, new_size, unknown_fields,
+                                                                archive);
   }
-
-  return deserialize_unpacked_repeated_elements(meta, tag, v, old_size, new_size, unknown_fields, archive);
 }
 
 template <typename Meta>
@@ -1096,15 +1293,15 @@ constexpr status deserialize_repeated_group(Meta /*meta*/, uint32_t tag, auto &&
 
   v.resize(new_size);
 
+  using element_type = std::remove_cvref_t<decltype(v[old_size])>;
+  auto scope = make_element_scope<element_type>(archive);
   for (auto i = old_size; i < new_size; ++i) {
     if (auto result = deserialize_group(tag_number(tag), v[i], archive); !result.ok()) [[unlikely]] {
       return result;
     }
-
     if (i < new_size - 1) {
-      // no error handling here, because  `count_groups()` already checked the tag
-      archive.maybe_advance_region();
-      (void)archive.read_tag();
+      consume_repeated_tag(archive);
+      scope.reset();
     }
   }
   return {};
@@ -1512,8 +1709,7 @@ contiguous_input_archive(const Buffer &, Context &)
     -> contiguous_input_archive<Context, std::ranges::range_value_t<Buffer>>;
 
 status deserialize_with_view_cache(auto &item, auto &archive, std::pmr::memory_resource *resource) {
-  repeated_view_cache cache;
-  cache.resource = resource;
+  repeated_view_cache cache{resource};
   archive.view_cache = &cache;
   const auto result = deserialize(item, archive);
   archive.view_cache = nullptr;
