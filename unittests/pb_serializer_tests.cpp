@@ -1108,11 +1108,6 @@ auto pb_meta(const interleaved_repeated_views &) -> std::tuple<
     hpp_proto::field_meta<4, &interleaved_repeated_views::label>,
     hpp_proto::field_meta<2, &interleaved_repeated_views::numbers, field_option::none, hpp_proto::vint64_t>>;
 
-static_assert(hpp_proto::pb_serializer::repeated_view_capacities<interleaved_repeated_views>().size() == 2);
-static_assert(hpp_proto::pb_serializer::repeated_view_capacity_index<interleaved_repeated_views, 1>() == 0);
-static_assert(hpp_proto::pb_serializer::repeated_view_capacity_index<interleaved_repeated_views, 3>() == 1);
-static_assert(hpp_proto::pb_serializer::repeated_view_capacities<example>().empty());
-
 struct interleaved_repeated_group_views {
   hpp_proto::equality_comparable_span<const example> children;
   int32_t separator = 0;
@@ -1129,24 +1124,123 @@ struct repeated_views_group_envelope {
 auto pb_meta(const repeated_views_group_envelope &)
     -> std::tuple<hpp_proto::field_meta<1, &repeated_views_group_envelope::nested, field_option::group>>;
 
+struct merged_view_envelope {
+  std::optional<interleaved_repeated_views> nested;
+  interleaved_repeated_group_views group;
+};
+
+auto pb_meta(const merged_view_envelope &)
+    -> std::tuple<hpp_proto::field_meta<1, &merged_view_envelope::nested>,
+                  hpp_proto::field_meta<2, &merged_view_envelope::group, field_option::group>>;
+
+struct packed_enum_view {
+  using range = std::span<const ForeignEnum>;
+  range values;
+};
+
+auto pb_meta(const packed_enum_view &) -> std::tuple<
+    hpp_proto::field_meta<1, &packed_enum_view::values, field_option::is_packed, packed_enum_view::range>>;
+
+struct borrowed_numbers {
+  static constexpr std::array<int32_t, 1> initial{7};
+  std::span<const int32_t> numbers{initial};
+};
+
+auto pb_meta(const borrowed_numbers &)
+    -> std::tuple<hpp_proto::field_meta<1, &borrowed_numbers::numbers, field_option::none, hpp_proto::vint32_t>>;
+
+struct replaced_view {
+  std::variant<std::monostate, borrowed_numbers, int32_t> value;
+};
+
+auto pb_meta(const replaced_view &) -> std::tuple<
+    hpp_proto::oneof_field_meta<&replaced_view::value, hpp_proto::field_meta<1, 1, field_option::explicit_presence>,
+                                hpp_proto::field_meta<2, 2, field_option::explicit_presence, hpp_proto::vint32_t>>>;
+
 const ut::suite test_repeated_view_allocation_growth = [] {
   using namespace boost::ut::operators;
   "lazy_tracking_table_is_only_allocated_on_revisit"_test = [] {
     std::pmr::monotonic_buffer_resource arena;
     counting_memory_resource resource;
     resource.upstream = &arena;
+    counting_memory_resource cache;
     interleaved_repeated_views value;
-    ut::expect(ut::fatal(hpp_proto::read_binpb(value, "\x0a\x02\x08\x01"sv, hpp_proto::alloc_from(resource)).ok()));
+    hpp_proto::pb_context context{hpp_proto::alloc_from(resource), hpp_proto::cache_alloc_from(cache)};
+    ut::expect(ut::fatal(hpp_proto::read_binpb(value, "\x0a\x02\x08\x01"sv, context).ok()));
     ut::expect(resource.alloc_calls == 1U);
     ut::expect(resource.allocated_bytes == sizeof(example));
+    ut::expect(cache.alloc_calls == 0U);
     resource.alloc_calls = 0;
     resource.allocated_bytes = 0;
-    ut::expect(ut::fatal(
-        hpp_proto::read_binpb(value, "\x0a\x02\x08\x01\x18\x01\x0a\x02\x08\x02"sv, hpp_proto::alloc_from(resource))
-            .ok()));
+    ut::expect(ut::fatal(hpp_proto::read_binpb(value, "\x0a\x02\x08\x01\x18\x01\x0a\x02\x08\x02"sv, context).ok()));
     ut::expect(value.children.size() == 2U);
-    ut::expect(resource.alloc_calls == 3U);
-    ut::expect(resource.allocated_bytes == 3 * sizeof(example) + 2 * sizeof(std::size_t));
+    ut::expect(resource.alloc_calls == 2U);
+    ut::expect(resource.allocated_bytes == 3 * sizeof(example));
+    ut::expect(cache.alloc_calls > 0U);
+    ut::expect(cache.alloc_calls == cache.dealloc_calls);
+  };
+
+  "capacity_tracking_fits_exact_object_arena"_test = [](bool explicit_cache) {
+    alignas(int32_t) std::array<std::byte, 3 * sizeof(int32_t)> storage{};
+    std::pmr::monotonic_buffer_resource arena(storage.data(), storage.size(), std::pmr::null_memory_resource());
+    counting_memory_resource cache;
+    interleaved_repeated_views value;
+    constexpr auto wire = "\x10\x01\x18\x01\x10\x02"sv;
+    if (explicit_cache) {
+      ut::expect(ut::fatal(
+          hpp_proto::read_binpb(value, wire, hpp_proto::alloc_from(arena), hpp_proto::cache_alloc_from(cache)).ok()));
+      ut::expect(cache.alloc_calls > 0U);
+      ut::expect(cache.alloc_calls == cache.dealloc_calls);
+    } else {
+      ut::expect(ut::fatal(hpp_proto::read_binpb(value, wire, hpp_proto::alloc_from(arena)).ok()));
+    }
+    ut::expect(std::ranges::equal(value.numbers, std::array{1, 2}));
+  } | std::array{false, true};
+
+  "duplicate_singular_messages_and_groups_share_capacity_across_merges"_test = [](bool chunked) {
+    constexpr std::size_t count = 1024;
+    std::string wire;
+    for (std::size_t i = 0; i < count; ++i) {
+      wire += "\x0a\x04\x0a\x02\x08\x01"sv; // nested { children { i: 1 } }
+      wire += "\x13\x0b\x08\x02\x0c\x14"sv; // group { children { i: 2 } }
+    }
+    merged_view_envelope value;
+    std::pmr::monotonic_buffer_resource arena;
+    counting_memory_resource resource;
+    resource.upstream = &arena;
+    if (chunked) {
+      const std::string_view bytes{wire};
+      const std::array chunks{bytes.substr(0, 101), bytes.substr(101)};
+      ut::expect(ut::fatal(hpp_proto::read_binpb(value, chunks, hpp_proto::alloc_from(resource)).ok()));
+    } else {
+      ut::expect(ut::fatal(hpp_proto::read_binpb(value, wire, hpp_proto::alloc_from(resource)).ok()));
+    }
+    ut::expect(ut::fatal(value.nested.has_value()));
+    ut::expect(value.nested->children.size() == count);
+    ut::expect(value.group.children.size() == count);
+    ut::expect(std::ranges::all_of(value.nested->children, [](auto child) { return child == example{.i = 1}; }));
+    ut::expect(std::ranges::all_of(value.group.children, [](auto child) { return child == example{.i = 2}; }));
+    ut::expect(resource.allocated_bytes < 8 * count * sizeof(example)) << resource.allocated_bytes;
+  } | std::array{false, true};
+
+  "replacing_a_oneof_invalidates_its_previous_storage"_test = [] {
+    replaced_view value;
+    std::pmr::monotonic_buffer_resource arena;
+    // Recreate the child at the same address with its original borrowed default.
+    constexpr auto wire = "\x0a\x02\x08\x01\x10\x00\x0a\x02\x08\x02"sv;
+    ut::expect(ut::fatal(hpp_proto::read_binpb(value, wire, hpp_proto::alloc_from(arena)).ok()));
+    ut::expect(ut::fatal(std::holds_alternative<borrowed_numbers>(value.value)));
+    const auto numbers = std::get<borrowed_numbers>(value.value).numbers;
+    ut::expect(std::ranges::equal(numbers, std::array{7, 2}));
+    ut::expect(numbers.data() != borrowed_numbers::initial.data());
+  };
+
+  "packed_enum_metadata_can_name_the_view_type"_test = [] {
+    packed_enum_view value;
+    std::pmr::monotonic_buffer_resource arena;
+    ut::expect(
+        ut::fatal(hpp_proto::read_binpb(value, "\x0a\x01\x01\x0a\x01\x02"sv, hpp_proto::alloc_from(arena)).ok()));
+    ut::expect(std::ranges::equal(value.values, std::array{ForeignEnum::FOO, ForeignEnum::BAR}));
   };
 
   "lazy_tracking_closed_enums_empty_runs_and_packed_segments"_test = [](bool chunked) {

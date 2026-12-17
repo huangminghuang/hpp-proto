@@ -236,6 +236,11 @@ auto bit_cast_view(const Bytes &input_range) {
   return bit_cast_view_t<T, Bytes>{input_range};
 }
 
+struct arena_vector_storage {
+  void *data = nullptr;
+  std::size_t capacity = 0;
+};
+
 /// The `arena_vector` class adapts an existing hpp_proto::equality_comparable_span or std::string_view, allowing the
 /// underlying memory to be allocated from a designated memory resource. This memory resource releases the allocated
 /// memory only upon its destruction, similar to std::pmr::monotonic_buffer_resource.
@@ -271,15 +276,18 @@ public:
   constexpr arena_vector(View &view, MemoryResource &mr) : mr(mr), view_(view) {}
   constexpr arena_vector(View &view, concepts::has_memory_resource auto &ctx)
       : mr(ctx.memory_resource()), view_(view) {}
-  // The saved capacity belongs to this view for one message decode only. A zero
-  // capacity keeps pre-existing (possibly borrowed/const) storage read-only.
-  constexpr arena_vector(View &view, concepts::has_memory_resource auto &ctx, std::size_t &saved_capacity)
-      : mr(ctx.memory_resource()), view_(view),
-        data_(saved_capacity == 0 ? nullptr : const_cast<value_type *>(view.data())), capacity_(saved_capacity),
-        saved_capacity_(&saved_capacity) {}
+  // A field address may be reused (e.g. a replaced oneof or a temporary
+  // map entry). Only reuse the actual block allocated by this decode.
+  constexpr arena_vector(View &view, concepts::has_memory_resource auto &ctx, arena_vector_storage &storage)
+      : mr(ctx.memory_resource()), view_(view), saved_storage_(&storage) {
+    if (storage.data == view.data()) {
+      data_ = static_cast<value_type *>(storage.data);
+      capacity_ = storage.capacity;
+    }
+  }
   constexpr ~arena_vector() {
-    if (saved_capacity_ != nullptr) {
-      *saved_capacity_ = capacity_;
+    if (saved_storage_ != nullptr) {
+      *saved_storage_ = {data_, capacity_};
     }
   }
   arena_vector(const arena_vector &) = delete;
@@ -398,10 +406,10 @@ private:
   View &view_;
   value_type *data_ = nullptr;
   std::size_t capacity_ = 0;
-  std::size_t *saved_capacity_ = nullptr;
+  arena_vector_storage *saved_storage_ = nullptr;
 
   [[nodiscard]] constexpr std::size_t capacity_for(std::size_t n) const {
-    if (saved_capacity_ == nullptr) {
+    if (saved_storage_ == nullptr) {
       return n;
     }
     constexpr auto max_capacity = std::numeric_limits<std::size_t>::max() / sizeof(value_type);
@@ -429,7 +437,7 @@ arena_vector(View &view, Context &ctx)
     -> arena_vector<View, std::remove_reference_t<decltype(std::declval<Context>().memory_resource())>>;
 
 template <concepts::dynamic_sized_view View, concepts::has_memory_resource Context>
-arena_vector(View &view, Context &ctx, std::size_t &)
+arena_vector(View &view, Context &ctx, arena_vector_storage &)
     -> arena_vector<View, std::remove_reference_t<decltype(std::declval<Context>().memory_resource())>>;
 
 constexpr auto as_modifiable(concepts::is_pb_context auto &context, concepts::dynamic_sized_view auto &view) {
