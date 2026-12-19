@@ -285,11 +285,7 @@ public:
       capacity_ = storage.capacity;
     }
   }
-  constexpr ~arena_vector() {
-    if (saved_storage_ != nullptr) {
-      *saved_storage_ = {data_, capacity_};
-    }
-  }
+  constexpr ~arena_vector() = default;
   arena_vector(const arena_vector &) = delete;
   arena_vector(arena_vector &&) = delete;
   arena_vector &operator=(const arena_vector &) = delete;
@@ -299,14 +295,10 @@ public:
     if (capacity_ < n) [[likely]] {
       const auto new_capacity = capacity_for(n);
       auto new_data = static_cast<value_type *>(mr.allocate(new_capacity * sizeof(value_type), alignof(value_type)));
-      if (view_.size() < n) [[likely]] {
-        std::uninitialized_copy(view_.begin(), view_.end(), new_data);
-        std::uninitialized_default_construct(new_data + view_.size(), new_data + n);
-      } else {
-        std::uninitialized_copy(view_.begin(), view_.begin() + static_cast<std::ptrdiff_t>(n), new_data);
-      }
-      data_ = new_data;
-      capacity_ = new_capacity;
+      const auto copied = std::min(size(), n);
+      std::uninitialized_copy_n(view_.begin(), copied, new_data);
+      std::uninitialized_default_construct(new_data + copied, new_data + n);
+      set_storage(new_data, new_capacity);
     } else if (n > view_.size()) {
       std::uninitialized_default_construct(data_ + view_.size(), data_ + n);
     }
@@ -343,8 +335,7 @@ public:
 
   constexpr void clear() {
     view_ = View{};
-    data_ = nullptr;
-    capacity_ = 0;
+    set_storage(nullptr, 0);
   }
 
   template <std::ranges::sized_range R>
@@ -381,8 +372,7 @@ public:
       const auto new_capacity = capacity_for(n);
       auto new_data = static_cast<value_type *>(mr.allocate(new_capacity * sizeof(value_type), alignof(value_type)));
       std::ranges::uninitialized_copy(view_, std::span{new_data, n});
-      data_ = new_data;
-      capacity_ = new_capacity;
+      set_storage(new_data, new_capacity);
       view_ = View{data_, view_.size()};
     }
   }
@@ -408,6 +398,16 @@ private:
   std::size_t capacity_ = 0;
   arena_vector_storage *saved_storage_ = nullptr;
 
+  // Publish only changes to the backing block. Keeping the adapter trivially
+  // destructible avoids cleanup on the common path through an empty view.
+  constexpr void set_storage(value_type *ptr, std::size_t capacity) noexcept {
+    data_ = ptr;
+    capacity_ = capacity;
+    if (saved_storage_ != nullptr) {
+      *saved_storage_ = {data_, capacity_};
+    }
+  }
+
   [[nodiscard]] constexpr std::size_t capacity_for(std::size_t n) const {
     if (saved_storage_ == nullptr) {
       return n;
@@ -421,8 +421,7 @@ private:
       const auto new_capacity = capacity_for(n);
       auto new_data = static_cast<value_type *>(mr.allocate(new_capacity * sizeof(value_type), alignof(value_type)));
       std::ranges::uninitialized_copy(r, std::span{new_data, n});
-      data_ = new_data;
-      capacity_ = new_capacity;
+      set_storage(new_data, new_capacity);
     } else if (view_.data() != r.data()) {
       std::ranges::copy(r, data_);
     }
